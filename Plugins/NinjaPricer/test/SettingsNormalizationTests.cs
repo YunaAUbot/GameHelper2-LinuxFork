@@ -17,7 +17,7 @@ public sealed class SettingsNormalizationTests
         NinjaPricerSettingsNormalizer.Normalize(settings);
 
         Assert.Equal(PriceFetcher.SourcePoe2Scout, settings.PriceSource);
-        Assert.Equal("Runes of Aldur", settings.League);
+        Assert.Equal("Conquerors of Wraeclast", settings.League);
         Assert.Equal(1, settings.RefreshIntervalMin);
     }
 

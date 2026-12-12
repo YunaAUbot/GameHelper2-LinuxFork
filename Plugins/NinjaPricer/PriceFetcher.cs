@@ -135,7 +135,7 @@ namespace NinjaPricer
         private static int fetchingSource = SourcePoe2Scout;
         private static bool isFailingOver;
         internal static TimeSpan RequestTimeout = TimeSpan.FromSeconds(10);
-        private static string configuredLeague = "Runes of Aldur";
+        private static string configuredLeague = NinjaPricerSettingsNormalizer.DefaultLeague;
         private static int configuredRefreshMinutes = 5;
         private static double chaosPerDivine = 12.0;
         private static double chaosPerExalted = 0.1;
@@ -187,7 +187,8 @@ namespace NinjaPricer
             lock (Gate)
             {
                 var source = priceSource == SourcePoeNinja ? SourcePoeNinja : SourcePoe2Scout;
-                var normalizedLeague = BoundString(string.IsNullOrWhiteSpace(league) ? "Runes of Aldur" : league.Trim());
+                var normalizedLeague = BoundString(string.IsNullOrWhiteSpace(league)
+                    ? NinjaPricerSettingsNormalizer.DefaultLeague : league.Trim());
                 var refresh = Math.Clamp(refreshIntervalMinutes, 1, 120);
                 var identityChanged = source != configuredSource ||
                     !string.Equals(normalizedLeague, configuredLeague, StringComparison.Ordinal);

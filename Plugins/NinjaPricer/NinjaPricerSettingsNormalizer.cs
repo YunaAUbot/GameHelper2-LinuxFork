@@ -2,7 +2,7 @@ namespace NinjaPricer;
 
 public static class NinjaPricerSettingsNormalizer
 {
-    public const string DefaultLeague = "Runes of Aldur";
+    public const string DefaultLeague = "Conquerors of Wraeclast";
 
     public static void Normalize(NinjaPricerSettings settings)
     {
