@@ -5,5 +5,16 @@
   "atlas.ritual_manual_fallback": "Manual",
   "atlas.ritual_score_hint": "Ranking score: known quantities use total prices; unknown quantities use unit prices. Unpriced rewards use manual weights. This is not a guaranteed route value.",
   "atlas.ritual_effective_weights_hint": "Routes are sorted by their total weight, highest first. Available automatic prices replace manual weights; otherwise the manual value applies. 0 = neutral; negative lowers priority.",
-  "atlas.ritual_manual_weight": "Manual fallback"
+  "atlas.ritual_manual_weight": "Manual fallback",
+  "atlas.hideouts": "Player hideouts",
+  "atlas.show_hideout_window": "Show hideout rewards window",
+  "atlas.show_hideout_window_hint": "Groups loaded player hideouts by reward. Select a hideout to draw a route from the nearest accessible map.",
+  "atlas.show_hideout_labels": "Show reward labels on hideouts",
+  "atlas.hideout_title": "Hideout rewards",
+  "atlas.hideout_filter": "Filter by reward or owner…",
+  "atlas.hideout_clear_route": "Clear route",
+  "atlas.hideout_count": "Player hideouts in the loaded area ({0})",
+  "atlas.hideout_col_reward": "Reward",
+  "atlas.hideout_col_count": "Hideouts",
+  "atlas.hideout_col_away": "Maps away"
 }
