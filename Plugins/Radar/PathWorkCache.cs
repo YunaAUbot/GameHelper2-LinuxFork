@@ -57,6 +57,14 @@ namespace Radar
             int doors, int segments, int fullInterval,
             Func<Vector2, List<Vector2>?, int, CancellationToken, List<Vector2>?> compute)
         {
+            this.Schedule(targets, origin, doors, segments, fullInterval,
+                (_, position, previous, recomputeSegments, token) => compute(position, previous, recomputeSegments, token));
+        }
+
+        public void Schedule(IEnumerable<(TKey Key, Vector2 Position)> targets, Vector2 origin,
+            int doors, int segments, int fullInterval,
+            Func<TKey, Vector2, List<Vector2>?, int, CancellationToken, List<Vector2>?> compute)
+        {
             this.Pump();
             if (this.pending != null) return;
             var snapshot = targets.GroupBy(t => t.Key).Select(g => g.First()).ToArray();
@@ -86,7 +94,7 @@ namespace Radar
                             Vector2.DistanceSquared(origin, old.Origin) < 2500) continue;
                         bool full = changed || now - old!.Full >= Math.Max(1000, fullInterval);
                         if (!full && old!.Path != null && old.Origin == origin) continue;
-                        var path = compute(target.Position, changed ? null : old?.Path, full ? 0 : segments, token);
+                        var path = compute(target.Key, target.Position, changed ? null : old?.Path, full ? 0 : segments, token);
                         result[target.Key] = new(target.Position, origin, doors, path, now, full ? now : old!.Full);
                         // Soft batch budget: finish one bounded A* search, then yield to other batches.
                         if (++completed >= 4 || timer.ElapsedMilliseconds >= 40) break;

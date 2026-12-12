@@ -2,6 +2,7 @@ namespace Radar
 {
     using System;
     using System.Collections.Generic;
+    using GameHelper.RemoteEnums.Entity;
     using GameHelper.RemoteObjects.Components;
     using GameHelper.RemoteObjects.States.InGameStateObjects;
 
@@ -39,6 +40,13 @@ namespace Radar
             foreach (var kv in areaInstance.AwakeEntities)
             {
                 var entity = kv.Value;
+
+                // Supplies are blockage entities, but forcing their footprint walkable can
+                // isolate the path target from the nearest reachable terrain.
+                if (entity.EntitySubtype == EntitySubtypes.SuppliesChest)
+                {
+                    continue;
+                }
 
                 // Method 1: TriggerableBlockage component (the canonical door marker)
                 if (entity.TryGetComponent<TriggerableBlockage>(out var _))
