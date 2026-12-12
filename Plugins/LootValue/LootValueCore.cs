@@ -12,7 +12,7 @@ using GameHelper.Plugin.Price;
 using GameHelper.RemoteEnums;
 using GameHelper.RemoteObjects.Components;
 using GameHelper.RemoteObjects.States.InGameStateObjects;
-using GameOffsets.Natives;
+using GameHelper.RemoteObjects.UiElement;
 using GameOffsets.Objects.UiElement;
 using ImGuiNET;
 using Newtonsoft.Json;
@@ -248,8 +248,6 @@ public sealed class LootValueCore : PCore<LootValueSettings>
 
 	private DateTime nextDiagUtc = DateTime.MinValue;
 
-	private const int UiElementTextOffset = 864;
-
 	private const int SlotTraversalBudgetPerFrame = 64;
 
 	private const int SlotRectangleBudgetPerFrame = 8;
@@ -275,10 +273,6 @@ public sealed class LootValueCore : PCore<LootValueSettings>
 	private MethodInfo? readUiOffsetMethod;
 
 	private MethodInfo? readStdVectorMethod;
-
-	private MethodInfo? readStdWStringStructMethod;
-
-	private MethodInfo? readStdWStringMethod;
 
 	private MethodInfo? readIntPtrMethod;
 
@@ -405,8 +399,6 @@ public sealed class LootValueCore : PCore<LootValueSettings>
 		uiParentsObj = null;
 		readUiOffsetMethod = null;
 		readStdVectorMethod = null;
-		readStdWStringStructMethod = null;
-		readStdWStringMethod = null;
 		readIntPtrMethod = null;
 		groundTagNames.Clear();
 		groundUniqueTagNames.Clear();
@@ -632,27 +624,8 @@ public sealed class LootValueCore : PCore<LootValueSettings>
 		MethodInfo methodInfo2 = methods.First((MethodInfo m) => m.Name == "ReadStdVector" && m.IsGenericMethod);
 		readUiOffsetMethod = methodInfo.MakeGenericMethod(typeof(UiElementBaseOffset));
 		readStdVectorMethod = methodInfo2.MakeGenericMethod(typeof(nint));
-		readStdWStringStructMethod = methodInfo.MakeGenericMethod(typeof(StdWString));
-		readStdWStringMethod = methods.First((MethodInfo m) => m.Name == "ReadStdWString" && m.GetParameters().Length == 1);
 		readIntPtrMethod = methodInfo.MakeGenericMethod(typeof(nint));
 		return true;
-	}
-
-	private string ReadUiElementText(nint element)
-	{
-		try
-		{
-			object obj = readStdWStringStructMethod.Invoke(handleObj, new object[1] { element + 864 });
-			if (obj == null)
-			{
-				return string.Empty;
-			}
-			return (readStdWStringMethod.Invoke(handleObj, new object[1] { obj }) as string) ?? string.Empty;
-		}
-		catch
-		{
-			return string.Empty;
-		}
 	}
 
 	private void ScanLootTags(LootValuePricingPass pricing)
@@ -685,7 +658,7 @@ public sealed class LootValueCore : PCore<LootValueSettings>
 					queue.Enqueue(item);
 				}
 			}
-			string text = ReadUiElementText(num);
+			string text = UiElementBase.ReadLabelText(num);
 			if (text.Length >= 3)
 			{
 				string text2 = text.Split('\n')[0].Trim();
@@ -946,8 +919,8 @@ public sealed class LootValueCore : PCore<LootValueSettings>
 					{
 						continue;
 					}
-					string text = ReadUiElementText(element).Split('\n')[0].Trim();
-					string text2 = ReadUiElementText(children6[0]);
+					string text = UiElementBase.ReadLabelText(element).Split('\n')[0].Trim();
+					string text2 = UiElementBase.ReadLabelText(children6[0]);
 					if (text.Length >= 2 && TryParseOwnedAmount(text2, out var amount) && amount > 0 && TryPriceNamedStack(pricing, text, amount, out string text3, out uint color, out bool highlight) && PluginUiElementReflection.TryGetAbsoluteRect(address5, out var position2, out var size2))
 					{
 						Vector2 vector2 = position2 + size2 * 0.5f;

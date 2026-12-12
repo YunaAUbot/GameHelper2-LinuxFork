@@ -6,6 +6,71 @@ Path of Exile 2; "0.5.x" references are the game patch the build targets.
 Sections marked **For plugin devs** describe newly exposed APIs you can read
 from your own plugins via `Core.*`.
 
+## [3.0.1] - 2026-12-12
+
+### Added
+
+- Radar marks unopened Conquerors supplies chests and shows paths to them.
+  The markers and paths disappear when you open the chests. Customize them
+  under Supplies in Radar settings.
+
+### Fixed
+
+- Fixed area change detection and reads for actor animations, deployed
+  entities, model paths, and the Trial of the Sekhemas map panel in PoE2 1.0.0.
+- Updated Atlas map content and badge detection, including Delirious maps.
+- Updated Atlas2's Ritual modifier data and fixed how it reads Rite paths,
+  additional maps, and the chance for a second modifier.
+
+### Changed
+
+- GameHelper now uses SkiaSharp for icons and Radar map textures. This
+  removes the vulnerable ImageSharp dependency and the Six Labors license
+  requirement for Release builds.
+
+## [3.0.0] - 2026-12-11
+
+**Tested plugins on PoE2 1.0.0:** Only Radar, Atlas2, AutoHotKeyTrigger, and HealthBars have been tested.
+
+### Changed
+
+- Updated GameHelper for Path of Exile 2 1.0.0, including area and terrain
+  data, entity components, actor skills and cooldowns, UI labels, and Atlas UI paths.
+- Radar now reads the zoom used by the game to draw the overlay map. The map
+  aligns at the default Large Map Fix value of 1.
+- LootValue now defaults to Conquerors of Wraeclast and respects poe.ninja
+  rate limits when refreshing prices.
+- OffsetHelper checks the record sizes for area stats, graph regions, and
+  environments. The static-address scanner has a fallback for GameCullSize.
+
+### Fixed
+
+- Atlas2 can trace routes between map nodes again using the updated Atlas
+  connection data from core.
+- Core now tracks the Gemcutting and Support Gemcutting panels through stable
+  pointers. OffsetHelper recognizes when chat has focus.
+
+## [2.9.0] - 2026-11-14
+
+### Changed
+
+- **Path of Exile 2 0.5.5g support.** Updated the area-change signature and
+  area-instance, world-area, and Atlas node layouts for the current patch.
+- **OffsetHelper coverage.** Added Atlas node probes and typed vector checks
+  for area content tags, map modifiers, and Atlas content and badges.
+
+### Fixed
+
+- **Loaded area files.** Updated loading-state fields, file entry size, and
+  area-change counters used by CurrentAreaLoadedFiles.
+- **Atlas discovery.** Corrected the world-map child path so Atlas2 can find
+  the Atlas panel and populate its node cache.
+- **Atlas2 ritual rewards.** Corrected the ritual seed and Atlas-stat pointer,
+  refreshed predictions when stats change, and suppressed predictions when
+  stat reads fail. Corrected the two-Perfect-Augmentation reward label.
+- **Atlas2 ritual routes.** Added missing tower classifications for Mesa,
+  Bluff, Alpine Ridge, and Sinking Spire so they cannot appear in ritual routes.
+
 ## [2.8.0] - 2026-09-15
 
 ### Added

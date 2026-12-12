@@ -137,6 +137,10 @@
                 Settings.RitualRewardWeightsVersion = 3;
             }
 
+            // Preserve the configured reward preference when splitting out the verified two-orb label.
+            if (Settings.RitualRewardWeights.TryGetValue("Perfect Orbs of Augmentation", out var augmentationWeight))
+                Settings.RitualRewardWeights.TryAdd("Perfect Orbs of Augmentation x2", augmentationWeight);
+
             LoadBiomeMap();
             LoadContentMap();
         }
@@ -380,7 +384,7 @@
             // instead of opening a separate process handle just to walk UiElement ChildrensPtr.
             var atlasCount = atlasUi.TotalChildrens;
 
-            if (atlasCount <= 0 || atlasCount > 10000)
+            if (atlasCount <= 0 || atlasCount > 30000)
                 return;
 
             if (++cacheFrameCounter >= CacheRefreshFrames || cachedAtlasCount != atlasCount || nodeCache.Count == 0)

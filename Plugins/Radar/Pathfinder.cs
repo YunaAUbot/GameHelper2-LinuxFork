@@ -49,6 +49,7 @@ namespace Radar
         /// <param name="start">Start position in grid coordinates.</param>
         /// <param name="end">Goal position in grid coordinates.</param>
         /// <param name="maxIterations">Search budget (nodes to expand).</param>
+        /// <param name="maxDistance">Maximum straight-line distance before skipping the search.</param>
         /// <param name="cancellationToken">Cancels search and smoothing after area changes.</param>
         /// <returns>Grid-space path from start to end, or null.</returns>
         public static List<Vector2>? FindPath(
@@ -58,6 +59,7 @@ namespace Radar
             Vector2 end,
             HashSet<(int, int)>? doorOverrides = null,
             int maxIterations = DefaultMaxIterations,
+            float maxDistance = DefaultMaxDistance,
             CancellationToken cancellationToken = default)
         {
             return FindPath(
@@ -68,7 +70,9 @@ namespace Radar
                 (int)Math.Round(end.X),
                 (int)Math.Round(end.Y),
                 doorOverrides,
-                maxIterations, cancellationToken);
+                maxIterations,
+                maxDistance,
+                cancellationToken);
         }
 
         /// <summary>
@@ -83,6 +87,7 @@ namespace Radar
             int endY,
             HashSet<(int, int)>? doorOverrides = null,
             int maxIterations = DefaultMaxIterations,
+            float maxDistance = DefaultMaxDistance,
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -97,13 +102,15 @@ namespace Radar
                 }
             }
 
-            // Quick distance cutoff — skip A* for very far POIs
-            var straightLineDist = MathF.Sqrt(
-                ((endX - startX) * (endX - startX)) +
-                ((endY - startY) * (endY - startY)));
-            if (straightLineDist > DefaultMaxDistance)
+            // Skip A* for distant targets unless the caller lifts the distance limit.
+            if (maxDistance < float.PositiveInfinity)
             {
-                return null;
+                var distanceX = (double)endX - startX;
+                var distanceY = (double)endY - startY;
+                if (maxDistance < 0 || (distanceX * distanceX) + (distanceY * distanceY) > (double)maxDistance * maxDistance)
+                {
+                    return null;
+                }
             }
 
             // If end is blocked, find the nearest walkable neighbor instead.
@@ -135,7 +142,7 @@ namespace Radar
             {
                 var dx = endX - x;
                 var dy = endY - y;
-                return MathF.Sqrt((dx * dx) + (dy * dy));
+                return MathF.Sqrt(((float)dx * dx) + ((float)dy * dy));
             }
 
             gScore[startKey] = 0f;

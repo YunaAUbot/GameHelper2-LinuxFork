@@ -11,9 +11,7 @@
     using System.Collections.Generic;
     using System;
     using System.Linq;
-    using SixLabors.ImageSharp;
-    using SixLabors.ImageSharp.PixelFormats;
-    using System.Buffers;
+    using SkiaSharp;
 
     unsafe internal sealed class ImGuiRenderer : IDisposable
     {
@@ -285,8 +283,10 @@
             ImGui.GetIO().DisplaySize = new Vector2(width, height);
         }
 
-        public IntPtr CreateImageTexture(Image<Rgba32> image, Format format)
+        public IntPtr CreateImageTexture(SKBitmap image, Format format)
         {
+            if (image.ColorType != SKColorType.Rgba8888 || image.AlphaType == SKAlphaType.Premul)
+                throw new ArgumentException("Expected RGBA8888 with straight alpha.", nameof(image));
             if (this.nativeOnly)
             {
                 if (image.Width <= 0 || image.Height <= 0 || image.Width > MaxNativeTextureWidth || image.Height > MaxNativeTextureHeight)
@@ -296,9 +296,12 @@
                 var bytes = checked(image.Width * image.Height * 4);
                 if (bytes > MaxNativeTextureBytes || this.nativeTextureBytes > MaxNativeTextureTotalBytes - bytes)
                     throw new InvalidOperationException("Native texture budget exceeded.");
-                if (!image.DangerousTryGetSinglePixelMemory(out Memory<Rgba32> nativeMemory))
-                    throw new Exception("Make sure to initialize MemoryAllocator.Default!");
-                var pixels = System.Runtime.InteropServices.MemoryMarshal.AsBytes(nativeMemory.Span).ToArray();
+                var pixels = GC.AllocateUninitializedArray<byte>(bytes);
+                var rowBytes = image.Width * 4;
+                var source = (byte*)image.GetPixels();
+                for (var y = 0; y < image.Height; y++)
+                    new ReadOnlySpan<byte>(source + y * image.RowBytes, rowBytes)
+                        .CopyTo(pixels.AsSpan(y * rowBytes, rowBytes));
                 var handle = new IntPtr(++this.nextNativeTextureId);
                 this.nativeTextures.Add(handle, new NativeTexture(handle, pixels, image.Width, image.Height, false, false, 0));
                 this.nativeTextureBytes += bytes;
@@ -306,13 +309,7 @@
             }
 
             var texDesc = new Texture2DDescription(format, image.Width, image.Height, 1, 1);
-            if (!image.DangerousTryGetSinglePixelMemory(out Memory<Rgba32> memory))
-            {
-                throw new Exception("Make sure to initialize MemoryAllocator.Default!");
-            }
-
-            using MemoryHandle imageMemoryHandle = memory.Pin();
-            var subResource = new SubresourceData(imageMemoryHandle.Pointer, texDesc.Width * 4);
+            var subResource = new SubresourceData(image.GetPixels(), image.RowBytes);
             using var texture = device.CreateTexture2D(texDesc, new[] { subResource });
             var resViewDesc = new ShaderResourceViewDescription(texture, ShaderResourceViewDimension.Texture2D, format, 0, texDesc.MipLevels);
             return RegisterTexture(device.CreateShaderResourceView(texture, resViewDesc));

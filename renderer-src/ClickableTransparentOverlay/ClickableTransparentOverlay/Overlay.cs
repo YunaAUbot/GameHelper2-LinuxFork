@@ -1,9 +1,7 @@
 ﻿namespace ClickableTransparentOverlay
 {
     using ClickableTransparentOverlay.Win32;
-    using SixLabors.ImageSharp;
-    using SixLabors.ImageSharp.PixelFormats;
-    using SixLabors.ImageSharp.Formats;
+    using SkiaSharp;
     using System;
     using System.Collections.Generic;
     using System.Diagnostics;
@@ -428,9 +426,9 @@
             }
             else
             {
-                var decorderOptions = new DecoderOptions();
-                decorderOptions.Configuration.PreferContiguousImageBuffers = true;
-                using var image = Image.Load<Rgba32>(decorderOptions, filePath);
+                using var codec = SKCodec.Create(filePath) ?? throw new InvalidDataException(filePath);
+                var info = new SKImageInfo(codec.Info.Width, codec.Info.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul);
+                using var image = SKBitmap.Decode(codec, info) ?? throw new InvalidDataException(filePath);
                 handle = this.renderer.CreateImageTexture(image, srgb ? Format.R8G8B8A8_UNorm_SRgb : Format.R8G8B8A8_UNorm);
                 width = (uint)image.Width;
                 height = (uint)image.Height;
@@ -445,10 +443,10 @@
         /// so this function can be called multiple times per frame.
         /// </summary>
         /// <param name="name">user friendly name given to the image.</param>
-        /// <param name="image">Image data in <see cref="Image"> format.</param>
+        /// <param name="image">RGBA8888 bitmap with straight alpha.</param>
         /// <param name="srgb"> a value indicating whether pixel format is srgb or not.</param>
         /// <param name="handle">output pointer to the image in the graphic device.</param>
-        public void AddOrGetImagePointer(string name, Image<Rgba32> image, bool srgb, out IntPtr handle)
+        public void AddOrGetImagePointer(string name, SKBitmap image, bool srgb, out IntPtr handle)
         {
             if (this.loadedTexturesPtrs.TryGetValue(name, out var data))
             {

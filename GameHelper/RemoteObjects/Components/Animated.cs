@@ -71,17 +71,15 @@ namespace GameHelper.RemoteObjects.Components
                 this.Id = entity.Id;
             }
 
-            this.ModelPath = this.ReadModelPath(reader, data.ModelInfoPtr);
+            this.ModelPath = this.ReadModelPath(reader, data.ModelPtr);
         }
 
-        // Resolves the .ao model file path via: ModelInfoPtr -> +0x18 file record -> StdWString
-        // Name at +0x08. Quiet reads so a transient/garbage pointer doesn't spam the log.
-        private string ReadModelPath(Utils.SafeMemoryHandle reader, IntPtr modelInfoPtr)
+        private string ReadModelPath(Utils.SafeMemoryHandle reader, IntPtr modelPtr)
         {
-            if (modelInfoPtr == IntPtr.Zero ||
-                !reader.TryReadMemory<AnimatedModelInfoOffsets>(modelInfoPtr, out var modelInfo) ||
-                modelInfo.ModelFileRecordPtr == IntPtr.Zero ||
-                !reader.TryReadMemory<FileInfoValueStruct>(modelInfo.ModelFileRecordPtr, out var fileRec))
+            if (modelPtr == IntPtr.Zero ||
+                !reader.TryReadMemory<AnimatedModelOffsets>(modelPtr, out var model) ||
+                model.FileRecordPtr == IntPtr.Zero ||
+                !reader.TryReadMemory<FileInfoValueStruct>(model.FileRecordPtr, out var fileRec))
             {
                 return string.Empty;
             }

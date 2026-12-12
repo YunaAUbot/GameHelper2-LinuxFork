@@ -181,6 +181,5 @@ namespace Radar
 
             return result;
         }
-
     }
 }

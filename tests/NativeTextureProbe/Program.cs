@@ -1,8 +1,7 @@
 using System;
 using System.Linq;
 using System.Reflection;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.PixelFormats;
+using SkiaSharp;
 using Vortice.DXGI;
 
 var assembly = typeof(ClickableTransparentOverlay.Overlay).Assembly;
@@ -36,7 +35,14 @@ var fontSentField = probeType.GetField("fontSent", BindingFlags.Static | Binding
 MethodInfo Method(string name) => type.GetMethod(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
     ?? throw new InvalidOperationException($"{name} missing");
 
-using var image = new Image<Rgba32>(2, 2, new Rgba32(10, 20, 30, 40));
+static SKBitmap Bitmap(int width, int height, SKColor color)
+{
+    var bitmap = new SKBitmap(width, height, SKColorType.Rgba8888, SKAlphaType.Unpremul);
+    bitmap.Erase(color);
+    return bitmap;
+}
+
+using var image = Bitmap(2, 2, new SKColor(10, 20, 30, 40));
 var handle = (IntPtr)(Method("CreateImageTexture").Invoke(renderer, new object[] { image, Format.R8G8B8A8_UNorm })
     ?? throw new InvalidOperationException("texture handle missing"));
 var pending = (Array)(Method("GetPendingNativeTextures").Invoke(renderer, null)
@@ -86,7 +92,7 @@ deletes = (long[])(Method("GetPendingNativeTextureDeletes").Invoke(renderer, nul
     ?? throw new InvalidOperationException("pending deletes missing"));
 if (deletes.Length != 0) throw new InvalidOperationException("acknowledged delete remained pending");
 
-using (var partialImage = new Image<Rgba32>(256, 257, new Rgba32(5, 6, 7, 8)))
+using (var partialImage = Bitmap(256, 257, new SKColor(5, 6, 7, 8)))
 {
     var partialHandle = (IntPtr)(Method("CreateImageTexture").Invoke(renderer, new object[] { partialImage, Format.R8G8B8A8_UNorm })
         ?? throw new InvalidOperationException("partial texture handle missing"));
@@ -104,13 +110,13 @@ using (var partialImage = new Image<Rgba32>(256, 257, new Rgba32(5, 6, 7, 8)))
 var handles = new System.Collections.Generic.List<IntPtr>();
 for (var index = 0; index < 64; index++)
 {
-    using var tiny = new Image<Rgba32>(1, 1, new Rgba32(1, 2, 3, 4));
+    using var tiny = Bitmap(1, 1, new SKColor(1, 2, 3, 4));
     handles.Add((IntPtr)(Method("CreateImageTexture").Invoke(renderer, new object[] { tiny, Format.R8G8B8A8_UNorm })
         ?? throw new InvalidOperationException("bounded texture handle missing")));
 }
 try
 {
-    using var overflow = new Image<Rgba32>(1, 1, new Rgba32(1, 2, 3, 4));
+    using var overflow = Bitmap(1, 1, new SKColor(1, 2, 3, 4));
     _ = Method("CreateImageTexture").Invoke(renderer, new object[] { overflow, Format.R8G8B8A8_UNorm });
     throw new InvalidOperationException("65th native texture was accepted");
 }
