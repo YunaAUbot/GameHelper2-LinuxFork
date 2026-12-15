@@ -13,6 +13,11 @@ configs/
 docs/
 
 Plugins/AmanamuVoidAlert
+/Plugins/AngeAppraiser
+/tests/AngeAppraiserProbe/
+/tools/ange_market_*.py
+/AngeAppraiser-Hermes*/
+/AngeAppraiser*.zip
 Plugins/AuraTracker
 Plugins/LootTracker
 Plugins/RitualHelper
