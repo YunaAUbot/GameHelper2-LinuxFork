@@ -5,288 +5,312 @@
 namespace GameHelper.Ui;
 
 using System;
-using System.Threading;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Linq;
-using System.Numerics;
-using Coroutine;
-using CoroutineEvents;
-using ImGuiNET;
+using System.Threading;
 
-/// <summary>
-///     Performance profiler for optimization purposes.
-/// </summary>
-public static class PerformanceProfiler
+/// <summary>Measures completed overlay frames and inclusive, named scopes.</summary>
+public static partial class PerformanceProfiler
 {
-    internal static readonly double NsPerTick = 1000000000.0 / Stopwatch.Frequency;
-    private static readonly ConcurrentDictionary<string, ProfileData> ProfileData = new();
-    private static readonly ConcurrentDictionary<string, double> CurrentFrameNs = new();
-    private static readonly ConcurrentDictionary<string, int> CurrentFrameCounts = new();
-    
-    private static DateTime lastUpdate = DateTime.MinValue;
-    private static List<ProfileRow> cachedRows = [];
-    private static bool showCurrentFrameOnly = true;
+    private const int FrameWindow = 600;
+    private const int ScopeWindow = 100;
+    private const int MaxScopes = 512;
+    private static readonly double MsPerTick = 1000.0 / Stopwatch.Frequency;
+    private static readonly Lock Gate = new();
+    private static readonly Frame[] Frames = new Frame[FrameWindow];
+    private static readonly Dictionary<ScopeKey, ProfileData> Profiles = new();
+    private static long completedFrames;
+    private static long previousStart;
+    private static long droppedSamples;
+    private static bool resetRequested;
 
-    internal static void InitializeCoroutines()
+    // Workers may finish between frames. Only synchronous calls on the thread inside
+    // GameOverlay.Render belong to the render lane, never tasks running in parallel.
+    [ThreadStatic] private static long frameStart;
+    [ThreadStatic] private static long frameBytes;
+
+    public static void StartFrame()
     {
-        CoroutineHandler.Start(RenderWindow());
+        frameBytes = GC.GetAllocatedBytesForCurrentThread();
+        frameStart = Stopwatch.GetTimestamp();
     }
 
+    public static void EndFrame()
+    {
+        var start = frameStart;
+        if (start == 0)
+        {
+            return;
+        }
+
+        var end = Stopwatch.GetTimestamp();
+        frameStart = 0;
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - frameBytes;
+        lock (Gate)
+        {
+            if (resetRequested)
+            {
+                Profiles.Clear();
+                completedFrames = previousStart = droppedSamples = 0;
+                resetRequested = false;
+                return;
+            }
+
+            var sample = new Frame(end - start, previousStart == 0 ? 0 : start - previousStart, allocated);
+            previousStart = start;
+            Frames[completedFrames++ % FrameWindow] = sample;
+            foreach (var profile in Profiles.Values)
+            {
+                profile.CompleteFrame();
+            }
+
+            if (sample.Ticks * MsPerTick >= SlowFrameThresholdMs)
+            {
+                ReportSlowFrame(end, sample);
+            }
+        }
+    }
+
+    /// <summary>Use stable type and operation names; dispose at the end of the measured block.</summary>
     public static IDisposable? Profile(string namespaceName, string methodName)
     {
-        if (!Core.GHSettings.ShowPerfProfiler)
+        // RemoteObjectBase calls this once per object. Leave detailed entity timing opt-in.
+        if (methodName == "UpdateData" && !Core.GHSettings.ShowPerfProfiler)
         {
             return null;
         }
 
-        var stopwatch = Stopwatch.StartNew();
-        return new ProfileDisposable($"{namespaceName}.{methodName}", stopwatch, ProfileData, CurrentFrameNs, CurrentFrameCounts);
+        return Scope.Begin(namespaceName, methodName);
     }
 
-    private static IEnumerator<Wait> RenderWindow()
+    /// <summary>
+    /// Returns detached data. Frame time excludes presentation/pacing; start-to-start interval
+    /// includes it. Worker times are grouped by completion, not added to render time.
+    /// </summary>
+    public static object Capture()
     {
-        while (true)
+        var plugins = new List<ScopeSummary>();
+        var renderScopes = new List<ScopeSummary>();
+        var workers = new List<ScopeSummary>();
+        long dropped;
+        object slowFrames;
+        Span<Frame> samples = stackalloc Frame[FrameWindow];
+        long count;
+        lock (Gate)
         {
-            yield return new Wait(GameHelperEvents.OnPostRender);
-            if (!Core.GHSettings.ShowPerfProfiler)
+            count = CopyFrames(samples);
+            dropped = droppedSamples;
+            slowFrames = CaptureReportStatus();
+            foreach (var (key, profile) in Profiles)
             {
-                continue;
-            }
+                if (profile.Calls == 0)
+                {
+                    continue;
+                }
 
-            ImGui.SetNextWindowSize(new Vector2(700, 500), ImGuiCond.FirstUseEver);
-            if (ImGui.Begin("Performance Profiler", ref Core.GHSettings.ShowPerfProfiler, ImGuiWindowFlags.MenuBar))
+                var destination = key.Worker ? workers : key.Method is "DrawUI" or "Update" ? plugins : renderScopes;
+                destination.Add(new ScopeSummary(key.Namespace, key.Method, profile.Calls,
+                    profile.Current.Calls, profile.Current.Ticks * MsPerTick, profile.Current.Bytes,
+                    profile.Total.Ticks * MsPerTick / profile.Total.Calls, profile.AverageMs, profile.AverageBytes));
+            }
+        }
+
+        var overlay = Core.Overlay;
+        var frameStats = Summarize(count, samples);
+        return new
+        {
+            completedFrames = count,
+            frameMs = frameStats.Render,
+            frameIntervalMs = frameStats.Interval,
+            frameAllocatedBytes = frameStats.Allocations,
+            activeFrameWindow = ScopeWindow,
+            plugins,
+            renderScopes,
+            workers,
+            droppedSamples = dropped,
+            slowFrames,
+            nativeRenderer = new
             {
-                if (ImGui.BeginMenuBar())
-                {
-                    if (ImGui.MenuItem("Reset"))
-                    {
-                        ProfileData.Clear();
-                    }
-                    ImGui.Checkbox("Current Frame Only", ref showCurrentFrameOnly);
-                    ImGui.EndMenuBar();
-                }
-                
-                EndFrame();
-                
-                var now = DateTime.Now;
-                if ((now - lastUpdate).TotalMilliseconds >= 500 || cachedRows.Count == 0)
-                {
-                    lastUpdate = now;
-                    var currentProfileData = ProfileData.ToList();
-                    var tempRows = new List<ProfileRow>();
-                    foreach (var kvp in currentProfileData)
-                    {
-                        var key = kvp.Key;
-                        var pd = kvp.Value;
-                        int count;
-                        double avgPerCallNs;
-                        double avgPerFrameNs;
-                        if (showCurrentFrameOnly)
-                        {
-                            if (!CurrentFrameNs.TryGetValue(key, out double currentFrameContrib) || currentFrameContrib == 0) continue;
-                            if (!CurrentFrameCounts.TryGetValue(key, out int currentFrameCount) || currentFrameCount == 0) continue;
-                            count = currentFrameCount;
-                            avgPerCallNs = currentFrameContrib / currentFrameCount;
-                            avgPerFrameNs = currentFrameContrib;
-                        }
-                        else
-                        {
-                            count = pd.Count;
-                            avgPerCallNs = pd.AverageTicks * NsPerTick;
-                            avgPerFrameNs = pd.AverageFrameNs;
-                        }
-                        tempRows.Add(new ProfileRow(key, count, avgPerCallNs, avgPerFrameNs));
-                    }
-                    cachedRows = tempRows;
-                }
-                if (ImGui.BeginTable("profilerTable", 4,
-                        ImGuiTableFlags.Sortable | ImGuiTableFlags.ScrollY | ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp,
-                        ImGui.GetContentRegionAvail()))
-                {
-                    ImGui.TableSetupColumn("Count");
-                    ImGui.TableSetupColumn("Name");
-                    ImGui.TableSetupColumn("Avg (Call)");
-                    ImGui.TableSetupColumn("Avg (Frame)", ImGuiTableColumnFlags.DefaultSort);
-                    
-                    ImGui.TableSetupScrollFreeze(0, 1);
-                    ImGui.TableHeadersRow();
-
-                    var sortSpecs = ImGui.TableGetSortSpecs();
-                    List<ProfileRow> sortedRows = cachedRows.OrderByDescending(r => r.AvgPerFrameNs).ToList(); // Default
-                    if (sortSpecs.SpecsCount > 0)
-                    {
-                        var spec = sortSpecs.Specs;
-                        int col = spec.ColumnIndex;
-                        bool ascending = spec.SortDirection == ImGuiSortDirection.Ascending;
-                        
-                        sortedRows = col switch
-                        {
-                            0 => ascending ? cachedRows.OrderBy(r => r.Count).ToList() : cachedRows.OrderByDescending(r => r.Count).ToList(), // Count
-                            1 => ascending ? cachedRows.OrderBy(r => r.Name).ToList() : cachedRows.OrderByDescending(r => r.Name).ToList(), // Name
-                            2 => ascending ? cachedRows.OrderBy(r => r.AvgPerCallNs).ToList() : cachedRows.OrderByDescending(r => r.AvgPerCallNs).ToList(), // Avg (Call)
-                            3 => ascending ? cachedRows.OrderBy(r => r.AvgPerFrameNs).ToList() : cachedRows.OrderByDescending(r => r.AvgPerFrameNs).ToList(), // Avg (Frame)
-                            _ => cachedRows.OrderByDescending(r => r.AvgPerFrameNs).ToList()
-                        };
-                    }
-
-                    foreach (var row in sortedRows)
-                    {
-                        ImGui.TableNextRow();
-                        ImGui.TableNextColumn();
-                        ImGui.Text(row.Count.ToString());
-
-                        ImGui.TableNextColumn();
-                        ImGui.Text(row.Name);
-
-                        ImGui.TableNextColumn();
-                        ImGui.Text(FormatTime(row.AvgPerCallNs));
-                            
-                        ImGui.TableNextColumn();
-                        ImGui.Text(FormatTime(row.AvgPerFrameNs));
-                    }
-
-                    ImGui.EndTable();
-                }
-            }
-            ImGui.End();
-        }
-    }
-        
-    public static void StartFrame()
-    {
-        if (!Core.GHSettings.ShowPerfProfiler)
-        {
-            return;
-        }
-            
-        CurrentFrameNs.Clear();
-        CurrentFrameCounts.Clear();
-    }
-        
-    public static void EndFrame()
-    {
-        if (!Core.GHSettings.ShowPerfProfiler)
-        {
-            return;
-        }
-
-        // Add frame samples for each profiled method
-        foreach (var kvp in CurrentFrameNs)
-        {
-            var key = kvp.Key;
-            var frameNs = kvp.Value;
-            ProfileData.AddOrUpdate(key,
-                _ => {
-                    var pd = new ProfileData();
-                    pd.AddFrameSample(frameNs);
-                    return pd;
-                },
-                (k, existing) => {
-                    existing.AddFrameSample(frameNs);
-                    return existing;
-                });
-        }
-    }
-        
-    private static string FormatTime(double ns)
-    {
-        return ns switch
-        {
-            >= 1000000000.0 => $"{ns / 1000000000.0:F2} s",
-            >= 1000000.0 => $"{ns / 1000000.0:F2} ms",
-            >= 1000.0 => $"{ns / 1000.0:F2} us",
-            _ => $"{ns:F2} ns"
+                bytesSent = overlay?.NativeBytesSent ?? 0L,
+                framesSent = overlay?.NativeFramesSent ?? 0L,
+                framesSkipped = overlay?.NativeFramesSkipped ?? 0L,
+            },
         };
     }
-}
 
-internal class ProfileData
-{
-    private const int WindowSize = 100;
-    private int totalCount;
-    private long sumTicks;
-    private double sumFrameNs;
-    private readonly ConcurrentQueue<long> recentTicks = new();
-    private readonly ConcurrentQueue<double> recentFrameNs = new();
-    public int Count => totalCount;
-
-    public double AverageTicks => !recentTicks.IsEmpty ? (double)sumTicks / recentTicks.Count : 0.0;
-    public double AverageFrameNs => !recentFrameNs.IsEmpty ? sumFrameNs / recentFrameNs.Count : 0.0;
-
-    public void AddSample(long ticks)
+    private static long CopyFrames(Span<Frame> samples)
     {
-        Interlocked.Increment(ref totalCount);
-        recentTicks.Enqueue(ticks);
-        Interlocked.Add(ref sumTicks, ticks);
-        while (recentTicks.Count > WindowSize)
+        Frames.AsSpan(0, (int)Math.Min(completedFrames, FrameWindow)).CopyTo(samples);
+        return completedFrames;
+    }
+
+    private static FrameStats Summarize(long count, ReadOnlySpan<Frame> samples)
+    {
+        var length = (int)Math.Min(count, FrameWindow);
+        if (length == 0)
         {
-            if (recentTicks.TryDequeue(out var old))
+            return default;
+        }
+
+        var last = samples[(int)((count - 1) % FrameWindow)];
+        Span<long> values = stackalloc long[length];
+        for (var i = 0; i < length; i++)
+        {
+            values[i] = samples[i].Ticks;
+        }
+
+        var render = Distribution.Measure(values, last.Ticks, MsPerTick);
+        for (var i = 0; i < length; i++)
+        {
+            values[i] = samples[i].Allocated;
+        }
+
+        var allocations = Distribution.Measure(values, last.Allocated, 1);
+        var intervals = 0;
+        foreach (var frame in samples[..length])
+        {
+            if (frame.Interval > 0)
             {
-                Interlocked.Add(ref sumTicks, -old);
+                values[intervals++] = frame.Interval;
+            }
+        }
+
+        return new FrameStats(render, Distribution.Measure(values[..intervals], last.Interval, MsPerTick), allocations);
+    }
+
+    private readonly record struct Frame(long Ticks, long Interval, long Allocated);
+    private readonly record struct FrameStats(Distribution Render, Distribution Interval, Distribution Allocations);
+    private readonly record struct Distribution(int Samples, double Last, double P50, double P95, double P99, double Max)
+    {
+        public static Distribution Measure(Span<long> values, long last, double scale)
+        {
+            if (values.IsEmpty)
+            {
+                return default;
+            }
+
+            values.Sort();
+            var n = values.Length;
+            var median = (values[(n - 1) / 2] + values[n / 2]) * 0.5;
+            return new Distribution(n, last * scale, median * scale,
+                values[(n * 95 - 1) / 100] * scale, values[(n * 99 - 1) / 100] * scale, values[^1] * scale);
+        }
+    }
+
+    private readonly record struct ScopeKey(string Namespace, string Method, bool Worker);
+    private readonly record struct ScopeSummary(string Name, string Method, long Calls, int FrameCalls,
+        double FrameMs, long? FrameAllocatedBytes, double AverageCallMs, double AverageActiveFrameMs,
+        double? AverageActiveFrameAllocatedBytes);
+
+    private sealed class Scope : IDisposable
+    {
+        // Keep the existing IDisposable ABI without allocating a stopwatch, key string or
+        // disposable on each DrawUI. Nested scopes must never share an active timer.
+        [ThreadStatic] private static Stack<Scope>? pool;
+        private ScopeKey key;
+        private int thread;
+        private long frame;
+        private long bytes;
+        private long start;
+
+        public static Scope Begin(string name, string method)
+        {
+            pool ??= new Stack<Scope>(8);
+            var scope = pool.TryPop(out var item) ? item : new Scope();
+            scope.thread = Environment.CurrentManagedThreadId;
+            scope.frame = frameStart;
+            scope.key = new ScopeKey(name, method, frameStart == 0);
+            scope.bytes = GC.GetAllocatedBytesForCurrentThread();
+            scope.start = Stopwatch.GetTimestamp();
+            return scope;
+        }
+
+        public void Dispose()
+        {
+            var ticks = Stopwatch.GetTimestamp() - this.start;
+            if (this.thread == 0)
+            {
+                return;
+            }
+
+            var local = this.thread == Environment.CurrentManagedThreadId;
+            long? allocated = local ? GC.GetAllocatedBytesForCurrentThread() - this.bytes : null;
+            var key = local && this.frame == frameStart ? this.key : this.key with { Worker = true };
+            this.thread = 0;
+            this.key = default;
+            if (local && pool is { Count: < 8 })
+            {
+                pool.Push(this);
+            }
+
+            lock (Gate)
+            {
+                if (!Profiles.TryGetValue(key, out var data))
+                {
+                    if (Profiles.Count >= MaxScopes || key.Namespace.Length > 256 || key.Method.Length > 256)
+                    {
+                        droppedSamples++;
+                        return;
+                    }
+
+                    Profiles.Add(key, data = new ProfileData());
+                }
+
+                data.Add(ticks, allocated);
             }
         }
     }
 
-    public void AddFrameSample(double ns)
+    private struct Sample
     {
-        recentFrameNs.Enqueue(ns);
-        // F-182: atomic add - was raw `+=`, racy on parallel ProfileDisposable.Dispose
-        // calls that update CurrentFrameNs from worker threads. Interlocked has no
-        // double Add overload, so use the standard CompareExchange loop pattern.
-        InterlockedAddDouble(ref sumFrameNs, ns);
-        while (recentFrameNs.Count > WindowSize)
+        public int Calls;
+        public long Ticks;
+        public long Allocated;
+        public int Unmeasured;
+        public readonly long? Bytes => this.Unmeasured == 0 ? this.Allocated : null;
+    }
+
+    private sealed class ProfileData
+    {
+        private readonly Sample[] recent = new Sample[ScopeWindow];
+        private int next;
+        private int activeFrames;
+        private Sample pending;
+        public Sample Current;
+        public Sample Total;
+        public long Calls { get; private set; }
+        public double AverageMs => this.Total.Ticks * MsPerTick / this.activeFrames;
+        public double? AverageBytes => (double?)this.Total.Bytes / this.activeFrames;
+
+        public void Add(long ticks, long? allocated)
         {
-            if (recentFrameNs.TryDequeue(out double old))
+            this.pending.Calls++;
+            this.pending.Ticks += ticks;
+            this.pending.Allocated += allocated.GetValueOrDefault();
+            if (!allocated.HasValue)
             {
-                InterlockedAddDouble(ref sumFrameNs, -old);
+                this.pending.Unmeasured++;
             }
         }
-    }
 
-    private static double InterlockedAddDouble(ref double location, double value)
-    {
-        double current, computed;
-        do
+        public void CompleteFrame()
         {
-            current = location;
-            computed = current + value;
+            this.Current = this.pending;
+            if (this.Current.Calls == 0)
+            {
+                return;
+            }
+
+            this.pending = default;
+            this.Calls += this.Current.Calls;
+            var old = this.recent[this.next];
+            this.recent[this.next] = this.Current;
+            this.next = (this.next + 1) % ScopeWindow;
+            this.activeFrames = Math.Min(this.activeFrames + 1, ScopeWindow);
+            this.Total.Calls += this.Current.Calls - old.Calls;
+            this.Total.Ticks += this.Current.Ticks - old.Ticks;
+            this.Total.Allocated += this.Current.Allocated - old.Allocated;
+            this.Total.Unmeasured += this.Current.Unmeasured - old.Unmeasured;
         }
-        while (Interlocked.CompareExchange(ref location, computed, current) != current);
-        return computed;
-    }
-}
-
-internal class ProfileRow(string name, int count, double avgPerCallNs, double avgPerFrameNs)
-{
-    public string Name { get; } = name;
-    public int Count { get; } = count;
-    public double AvgPerCallNs { get; } = avgPerCallNs;
-    public double AvgPerFrameNs { get; } = avgPerFrameNs;
-}
-
-internal class ProfileDisposable(
-    string methodName,
-    Stopwatch stopwatch,
-    ConcurrentDictionary<string, ProfileData> profileData,
-    ConcurrentDictionary<string, double> currentFrameNs,
-    ConcurrentDictionary<string, int> currentFrameCounts)
-    : IDisposable
-{
-    public void Dispose()
-    {
-        stopwatch.Stop();
-        var elapsedTicks = stopwatch.ElapsedTicks;
-        var elapsedNs = elapsedTicks * PerformanceProfiler.NsPerTick;
-        profileData.AddOrUpdate(methodName,
-            _ => { var pd = new ProfileData(); pd.AddSample(elapsedTicks); return pd; },
-            (key, existing) => { existing.AddSample(elapsedTicks); return existing; });
-        currentFrameNs.AddOrUpdate(methodName,
-            _ => elapsedNs,
-            (key, existing) => existing + elapsedNs);
-        currentFrameCounts.AddOrUpdate(methodName,
-            _ => 1,
-            (key, existing) => existing + 1);
     }
 }

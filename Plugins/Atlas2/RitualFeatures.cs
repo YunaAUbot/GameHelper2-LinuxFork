@@ -29,19 +29,18 @@ namespace Atlas2
         private const uint IsVisibleMask = 0x800;
 
         // Ritual state lives on the atlas node-list container: line mode is page mode 6, line id
-        // is TinyMT seed word 0, and the two vectors contain clicked-but-pending and committed
-        // atlas grid coordinates respectively.
-        private const int PanelLineModeOffset = 0x677;
-        // Current client: ritualLineToggleNode loads this into the reward-roll seed argument.
-        private const int PanelLineIdOffset = 0x680;
-        private const int PanelPendingVecOffset = 0x688;
-        private const int PanelCommittedVecOffset = 0x6A0;
+        // is TinyMT seed word 0. The December 15 patch moved these and both graph vectors by 8 bytes.
+        private const int PanelLineModeOffset = 0x67F;
+        private const int PanelLineIdOffset = 0x688;
+        private const int PanelPendingVecOffset = 0x690;
+        private const int PanelCommittedVecOffset = 0x6A8;
+        private const int PanelRitualOriginOffset = 0x6C0;
 
         // The game binary-searches this precomputed candidate table. Each 0x44-byte entry is
         // 17 int32 values: node (x,y), followed by five (x,y,extra) candidate triples. candIdx is
         // the candidate's lexicographic rank after (0,0) sentinels and committed nodes are removed.
-        private const int PanelCandTableBeginOffset = 0x5D0;
-        private const int PanelCandTableEndOffset = 0x5D8;
+        private const int PanelCandTableBeginOffset = 0x5D8;
+        private const int PanelCandTableEndOffset = 0x5E0;
         private const int CandTableEntryStride = 0x44;
         private const int CandTableMaxCandidates = 5;
         private string RitualRollLogPathname => Path.Join(DllDirectory, "config", "ritual_roll_log.jsonl");
@@ -116,9 +115,7 @@ namespace Atlas2
         // grid -> predicted first Rite mod for the current line's next candidates (see BuildRitualPredictions).
         private static readonly Dictionary<StdTuple2D<int>, string> EmptyRitualPredictions = new();
         private Dictionary<StdTuple2D<int>, string> ritualPredictions = EmptyRitualPredictions;
-        // Node under the cursor (accessible/completed only) — the hypothetical START for the
-        // pre-click ritual chain while no node is committed yet. One-frame lag by design:
-        // predictions build before the node pass hit-tests the cursor.
+        // Accessible node under the cursor, before checking Ritual-specific eligibility.
         private StdTuple2D<int>? ritualHoverGrid;
 
         // Reads a vector of atlas grids as (x,y) int pairs. Committed/candidate chains are tiny;
@@ -484,8 +481,8 @@ namespace Atlas2
         // While drawing the ritual line the game shows a header with how many maps can still
         // be picked (the first pick — the start node — consumes one). Authoritative live value,
         // so it overrides the computed 5 + additional-maps stat when readable.
-        // GameUi → [23] → [2] → [0], label fingerprint 0x502EE1.
-        private static readonly int[] RitualPickCounterPath = { 23, 2, 0 };
+        // GameUi → World Map → selection header → counter.
+        private static readonly int[] RitualPickCounterPath = { 23, 1, 0 };
         private const uint RitualPickCounterFp = 0x502EE1;
 
         // Reads the counter as the first integer in the label text (locale-independent).
@@ -536,38 +533,52 @@ namespace Atlas2
         private string ritualPredSig;
         private Dictionary<StdTuple2D<int>, string> ritualPredCache = EmptyRitualPredictions;
 
-        // Predict the Rite mods for EVERY node the ritual line can still reach from its current
-        // frontier, up to the line's max length.
-        // Each node's mod is rolled for the path that reaches it (committedCount = base + depth;
-        // candIdx = its rank among the frontier's candidates minus the committed path). Returns
-        // grid -> predicted first-mod text. Cached per line-state.
-        private Dictionary<StdTuple2D<int>, string> BuildRitualPredictions(IntPtr panel)
+        private void UpdateRitualRoutes(IntPtr panel)
         {
-            if (panel == IntPtr.Zero) return EmptyRitualPredictions;
             EnsureRitualPool();
-            if (ritualPool == null || ritualPool.Count == 0) return EmptyRitualPredictions;
+            if (ritualPool.Count == 0) return;
 
-            // Hover preview ONLY, and only BEFORE the first node is picked: once the line has a
-            // start (committed, or clicked-but-unconfirmed pending), the planner window owns the
-            // route display and the always-on green chain would just be noise on the atlas.
-            var committed = ReadGridVector(IntPtr.Add(panel, PanelCommittedVecOffset));
-            int committedReal = committed.Count;   // before a hypothetical start is inserted
+            var committed = ReadGridVector(panel + PanelCommittedVecOffset);
+            var candTable = ReadCandidateTable(panel, committed.Count > 0 ? committed[^1] : ritualHoverGrid);
+            List<StdTuple2D<int>> roots;
             if (committed.Count > 0)
-                return EmptyRitualPredictions;
-            // Pre-click chain. The first click adds no randomness: lineId and the candidate
-            // table exist before the line starts, and the start node itself is never rolled
-            // (ritualLineToggleNode's empty-committed branch just adds it to pending). So the
-            // whole chain from a hypothetical (hovered) start is already determined. Only while
-            // the game is actually in ritual line mode.
-            if (Read<byte>(IntPtr.Add(panel, PanelLineModeOffset)) == 0)
-                return EmptyRitualPredictions;
-            if (ReadGridVector(IntPtr.Add(panel, PanelPendingVecOffset)).Count > 0)
-                return EmptyRitualPredictions;
-            if (this.ritualHoverGrid is { } start)
-                committed.Add(start);
+            {
+                if (!Settings.ShowRitualPlanner) return;
+                roots = [committed[^1]];
+            }
             else
-                return EmptyRitualPredictions;
+            {
+                roots = ReadGridVector(panel + PanelPendingVecOffset, Math.Max(64, nodeCache.Count));
+                if (roots.Count == 0)
+                {
+                    // The Effigy quest can expose only the origin, not a selectable vector.
+                    // Only its accessible neighbours are highlighted, not the entire frontier.
+                    var origin = Read<StdTuple2D<int>>(panel + PanelRitualOriginOffset);
+                    if (ritualNames.TryGetValue(origin, out var name) && RitualMaps.Contains(name)
+                        && candTable.TryGetValue(origin, out var neighbours))
+                    {
+                        foreach (var grid in neighbours)
+                            if (routes.IsSource(grid)) roots.Add(grid);
+                    }
+                }
 
+                roots.RemoveAll(ritualBlocked.Contains);
+                roots.Sort((a, b) => a.X != b.X ? a.X.CompareTo(b.X) : a.Y.CompareTo(b.Y));
+                for (int i = roots.Count - 1; i > 0; i--)
+                    if (roots[i].Equals(roots[i - 1])) roots.RemoveAt(i);
+
+                if (ritualHoverGrid is { } start && roots.Contains(start))
+                    ritualPredictions = BuildRitualPredictions(panel, start, candTable);
+            }
+
+            if (Settings.ShowRitualPlanner)
+                BuildPlannerChains(panel, committed, roots, candTable);
+        }
+
+        // Hover previews start at the first pick, which itself rolls no reward.
+        private Dictionary<StdTuple2D<int>, string> BuildRitualPredictions(IntPtr panel, StdTuple2D<int> start,
+            Dictionary<StdTuple2D<int>, List<StdTuple2D<int>>> candTable)
+        {
             uint lineId = Read<uint>(IntPtr.Add(panel, PanelLineIdOffset));
             var stats = ReadRitualStats(panel);
             if (stats.Count == 0)
@@ -581,13 +592,12 @@ namespace Atlas2
             var sb = new StringBuilder();
             sb.Append(lineId);
             AppendRitualStatsSignature(sb, stats);
-            foreach (var g in committed) sb.Append(';').Append(g.X).Append(',').Append(g.Y);
+            sb.Append(';').Append(start.X).Append(',').Append(start.Y);
             var sig = sb.ToString();
             if (sig == ritualPredSig && ritualPredCache != null)
                 return ritualPredCache;
 
             var result = new Dictionary<StdTuple2D<int>, string>();
-            var candTable = ReadCandidateTable(panel, committed[committed.Count - 1]);
 
             var pool = new List<RitualRow>(ritualPool.Count);
             foreach (var row in ritualPool)
@@ -605,8 +615,8 @@ namespace Atlas2
             // (assumed to decrement as nodes commit — the roll log records it for verification);
             // when readable it overrides the stat-derived length.
             if (TryReadRitualPickCounter(out var picksLeft))
-                lineLen = committedReal + picksLeft;
-            int maxDepth = Math.Min(RitualMaxLookaheadDepth, Math.Max(0, lineLen - committed.Count));
+                lineLen = picksLeft;
+            int maxDepth = Math.Min(RitualMaxLookaheadDepth, Math.Max(0, lineLen - 1));
 
             // Nodes the line can never be drawn onto. The old dat-row +0x7C category moved in
             // 0.6.x and is no longer safe to use: it now marks ordinary eligible maps too.
@@ -615,26 +625,17 @@ namespace Atlas2
             // Blocked nodes KEEP their slot in the candidate rank space — the validated candIdx
             // model ranks the raw table minus committed only — but they get no predicted label
             // and the chain is not extended through them.
-            var blocked = new HashSet<StdTuple2D<int>>();
-            foreach (var nd in nodeCache)
-            {
-                if (nd.State == AtlasNodeState.CompletedBase
-                    || string.Equals(nd.Type, "unique", StringComparison.OrdinalIgnoreCase)
-                    || nd.Tags.Contains("tower", StringComparer.OrdinalIgnoreCase)
-                    || nd.Tags.Contains("hideout", StringComparer.OrdinalIgnoreCase))
-                    blocked.Add(nd.GridPosition);
-            }
+            var blocked = ritualBlocked;
 
             if (pool.Count > 0 && maxDepth > 0)
             {
-                var frontier = committed[committed.Count - 1];
-                var visited = new HashSet<StdTuple2D<int>>(committed);   // never revisit committed
+                var visited = new HashSet<StdTuple2D<int>> { start };
                 int budget = RitualMaxPredictNodes;
                 // BFS by depth so each node is reached via its shallowest (most direct) path, giving
                 // the committedCount/candIdx of that path. Recomputed live as the line is drawn, so the
                 // chosen path stays exact; branches are a guide.
                 var queue = new Queue<(StdTuple2D<int> node, HashSet<StdTuple2D<int>> cset, int depth)>();
-                queue.Enqueue((frontier, new HashSet<StdTuple2D<int>>(committed), 0));
+                queue.Enqueue((start, new HashSet<StdTuple2D<int>> { start }, 0));
                 while (queue.Count > 0 && budget > 0)
                 {
                     var (node, cset, depth) = queue.Dequeue();
@@ -642,7 +643,7 @@ namespace Atlas2
                     if (!candTable.TryGetValue(node, out var raw) || raw.Count == 0) continue;
                     var cands = raw.Where(c => !cset.Contains(c))
                                    .OrderBy(c => c.X).ThenBy(c => c.Y).ToList();
-                    uint cc = (uint)cset.Count;   // = committed.Count + depth
+                    uint cc = (uint)cset.Count;
                     for (int i = 0; i < cands.Count; i++)
                     {
                         if (budget <= 0) break;
@@ -876,52 +877,13 @@ namespace Atlas2
 
         // Enumerate all chains from every root. Cached by (lineId, depth, committed, roots);
         // rebuilt when the committed line or the eligible-start set changes.
-        private void BuildPlannerChains(IntPtr panel)
+        private void BuildPlannerChains(IntPtr panel, List<StdTuple2D<int>> committed,
+            List<StdTuple2D<int>> roots, Dictionary<StdTuple2D<int>, List<StdTuple2D<int>>> candTable)
         {
-            if (panel == IntPtr.Zero)
-                return;
-            EnsureRitualPool();
-            if (ritualPool == null || ritualPool.Count == 0)
-                return;
-
-            // Roots: while a line is being drawn its committed frontier is the only root. Before
-            // the first pick, the panel's pending vector is the game's authoritative selectable
-            // set. AtlasPanel's click handler rejects any grid absent from this vector, and it is
-            // populated for both the initial quest choice and later/repeat Rites.
-            var committed = ReadGridVector(IntPtr.Add(panel, PanelCommittedVecOffset));
             int committedReal = committed.Count;
             plannerLineActive = committedReal > 0;
-            var candTable = ReadCandidateTable(panel,
-                plannerLineActive ? committed[^1] : (StdTuple2D<int>?)null);
-
-            // Ineligible nodes (same conservative set as BuildRitualPredictions): they keep
-            // their candIdx rank but can't join the line. Also build grid → display name.
-            var blocked = new HashSet<StdTuple2D<int>>();
-            var gridName = new Dictionary<StdTuple2D<int>, string>(nodeCache.Count);
-            foreach (var nd in nodeCache)
-            {
-                gridName[nd.GridPosition] = nd.Drawable ? nd.MapName : "???";
-                if (nd.State == AtlasNodeState.CompletedBase
-                    || string.Equals(nd.Type, "unique", StringComparison.OrdinalIgnoreCase)
-                    || nd.Tags.Contains("tower", StringComparer.OrdinalIgnoreCase)
-                    || nd.Tags.Contains("hideout", StringComparer.OrdinalIgnoreCase))
-                    blocked.Add(nd.GridPosition);
-            }
-
-            var roots = new List<StdTuple2D<int>>();
-            if (plannerLineActive)
-            {
-                roots.Add(committed[^1]);
-            }
-            else
-            {
-                roots.AddRange(ReadGridVector(IntPtr.Add(panel, PanelPendingVecOffset),
-                        Math.Max(64, nodeCache.Count))
-                    .Where(g => !blocked.Contains(g))
-                    .Distinct());
-            }
-
-            roots.Sort((a, b) => a.X != b.X ? a.X.CompareTo(b.X) : a.Y.CompareTo(b.Y));
+            var blocked = ritualBlocked;
+            var gridName = ritualNames;
             plannerStartCount = roots.Count;
             if (roots.Count == 0)
             {
@@ -1163,28 +1125,11 @@ namespace Atlas2
 
         // Map overlay for the selected chains: a ray from the player marker to the chain's start,
         // the route polyline, and a reward pill at every picked node.
-        private void DrawPlannerOverlay(ImDrawListPtr drawList, Vector2 playerLocation, float uiScale)
+        private void DrawPlannerOverlay(ImDrawListPtr drawList, Vector2 playerLocation, float uiScale,
+            Dictionary<StdTuple2D<int>, Vector2> centers)
         {
             if (plannerSelected.Count == 0 || plannerChains.Count == 0)
                 return;
-
-            var needed = new HashSet<StdTuple2D<int>>();
-            foreach (var c in plannerChains)
-                if (plannerSelected.ContainsKey(c.Key))
-                    foreach (var g in c.Nodes)
-                        needed.Add(g);
-            if (needed.Count == 0)
-                return;
-
-            var centers = new Dictionary<StdTuple2D<int>, Vector2>(needed.Count);
-            foreach (var nd in nodeCache)
-            {
-                if (!needed.Contains(nd.GridPosition))
-                    continue;
-                var ui = Core.States.InGameStateObject.GameUi.Atlas[nd.Index];
-                if (ui != null)
-                    centers[nd.GridPosition] = ui.Position + ui.Size * 0.5f;
-            }
 
             drawList.ChannelsSetCurrent(ChannelLines);
             float th = MathF.Max(2f, 2.5f * uiScale);

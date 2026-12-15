@@ -5,7 +5,6 @@
 namespace PickupHelper
 {
     using System.Runtime.InteropServices;
-    using System.Threading;
 
     /// <summary>
     ///     Minimal user32 P/Invoke wrappers for mouse clicking and key-state polling.
@@ -28,19 +27,28 @@ namespace PickupHelper
         [DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int vKey);
 
+        [DllImport("user32.dll")]
+        private static extern nint GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(nint window, out uint processId);
+
         /// <summary>
         ///     Performs a left mouse down/up at the current cursor position.
         /// </summary>
-        internal static void LeftClick()
+        internal static bool TryLeftClick(uint gamePid)
         {
-            if (DisableNativeInput)
+            // The host's foreground flag is sampled, not an input-time guarantee.
+            if (DisableNativeInput || gamePid == 0) return false;
+            var foreground = GetForegroundWindow();
+            if (foreground == 0 || GetWindowThreadProcessId(foreground, out var owner) == 0 || owner != gamePid)
             {
-                return;
+                return false;
             }
 
             mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
-            Thread.Sleep(1);
             mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+            return true;
         }
 
         /// <summary>

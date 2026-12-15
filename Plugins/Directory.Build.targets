@@ -1,4 +1,7 @@
 <Project>
+  <Import Project="$(LocalPluginReferenceTargets)"
+          Condition="'$(LocalPluginBuild)' == 'true' and Exists('$(LocalPluginReferenceTargets)')" />
+
   <Target Name="CopyPluginLocalizationFiles"
           AfterTargets="Build"
           Condition="'$(Fork)' != 'Legacy' And Exists('$(MSBuildProjectDirectory)\Localization')">
@@ -13,6 +16,6 @@
     <Copy SourceFiles="@(_PluginLocalizationFiles)"
           DestinationFolder="$(MSBuildProjectDirectory)\..\..\GameHelper\$(OutDir)Plugins\$(ProjectName)\Localization"
           SkipUnchangedFiles="true"
-          Condition="'@(_PluginLocalizationFiles)' != ''" />
+          Condition="'@(_PluginLocalizationFiles)' != '' and '$(LocalPluginBuild)' != 'true'" />
   </Target>
 </Project>

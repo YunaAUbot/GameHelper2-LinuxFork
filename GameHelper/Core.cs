@@ -106,6 +106,7 @@ namespace GameHelper
         /// </summary>
         public static void Initialize()
         {
+            GameHelper.Plugin.PluginDiagnostics.LoadBuildManifest();
             try
             {
                 var versionInfo = FileVersionInfo.GetVersionInfo(Assembly.GetExecutingAssembly().Location);

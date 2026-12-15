@@ -124,6 +124,14 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
         /// </summary>
         public ConcurrentDictionary<EntityNodeKey, Entity> AwakeEntities { get; }
 
+        private readonly AwakeEntityIndex awakeEntityIndex = new();
+
+        /// <summary>Awake entities of this type, valid until the next area or entity update.</summary>
+        public IReadOnlyList<Entity> GetEntities(EntityTypes type) => this.awakeEntityIndex.Get(type, this.AwakeEntities);
+
+        /// <summary>Awake entities of this subtype, valid until the next area or entity update.</summary>
+        public IReadOnlyList<Entity> GetEntities(EntitySubtypes subtype) => this.awakeEntityIndex.Get(subtype, this.AwakeEntities);
+
         /// <summary>
         ///     Gets the result of the last on-demand scan of the game's SleepingEntities map,
         ///     filtered to entities whose path contains "Abyss". Populated only when the
@@ -288,6 +296,7 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
             this.ServerDataObject.Address = data.PlayerInfo.ServerDataPtr;
             this.Player.Address = data.PlayerInfo.LocalPlayerPtr;
             this.UpdateEntities(data.Entities.AwakeEntities, this.AwakeEntities, true);
+            this.awakeEntityIndex.Invalidate();
             this.AddEntityBackedPlayerBuffs();
         }
 
@@ -380,7 +389,7 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
             var staleCleanup = Core.GHSettings.EnableStaleEntityCleanup;
             var staleThreshold = Core.GHSettings.StaleEntityFrameThreshold;
             this.uselesssEntities = 0;
-            Parallel.ForEach(data, (kv) =>
+            void PrepareEntry(KeyValuePair<EntityNodeKey, Entity> kv)
             {
                 if (kv.Value.IsValid)
                 {
@@ -421,7 +430,21 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
                 }
 
                 kv.Value.IsValid = false;
-            });
+            }
+
+            // IsEmpty/Count on ConcurrentDictionary can acquire all bucket locks. The live
+            // map's count is already available, so use it to pick the cheap sequential path.
+            if (ePtr.Size < 32)
+            {
+                foreach (var kv in data) PrepareEntry(kv);
+            }
+            else
+            {
+                Parallel.ForEach(data, new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = Core.GHSettings.EntityReaderMaxDegreeOfParallelism,
+                }, PrepareEntry);
+            }
 
             this.NetworkBubbleEntityCount = reader.ReadStdMap<EntityNodeKey, EntityNodeValue>(ePtr, 100000, dc == false, (key, value) =>
             {
@@ -716,6 +739,7 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
             this.totalEntityRemoved = 0;
             this.uselesssEntities = 0;
             this.AwakeEntities.Clear();
+            this.awakeEntityIndex.Clear();
             this.SleepingEntities.Clear();
             this.sleepingPaths = new();
             this.lastSleepingScanCount = 0;

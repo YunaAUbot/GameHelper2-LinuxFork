@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
@@ -119,14 +120,18 @@ namespace NinjaPricer
         private static HttpClient Http = CreateHttpClient();
 
         private static readonly object Gate = new();
-        private static Dictionary<string, double> flatPricesChaos = new(StringComparer.OrdinalIgnoreCase);
-        private static Dictionary<string, List<UniquePriceListing>> uniqueListingsByName = new(StringComparer.OrdinalIgnoreCase);
-        private static Dictionary<string, string> pathBasenameToItemName = new(StringComparer.OrdinalIgnoreCase);
+        // Only identity changes and the final rename serialize with one another. Readers
+        // and regular refresh checks never wait for the filesystem.
+        private static readonly object CommitGate = new();
+        private static long nextRevision;
+        private static long joinedRefreshes;
+        private static double lastFetchMs;
+        private static double lastPersistMs;
+        private static string lastFailureKind = string.Empty;
 
         private static bool isFetching;
         private static string pluginDir = string.Empty;
         private static string cacheFilePath = string.Empty;
-        private static DateTime lastFetchTime = DateTime.MinValue;
         private static string lastFetchError = string.Empty;
         private static int consecutiveFailureCount;
         private static DateTime nextRetryUtc = DateTime.MinValue;
@@ -137,8 +142,12 @@ namespace NinjaPricer
         internal static TimeSpan RequestTimeout = TimeSpan.FromSeconds(10);
         private static string configuredLeague = NinjaPricerSettingsNormalizer.DefaultLeague;
         private static int configuredRefreshMinutes = 5;
-        private static double chaosPerDivine = 12.0;
-        private static double chaosPerExalted = 0.1;
+        private static volatile PriceBook published = EmptyBook();
+        internal static PriceBook Published => published;
+        internal static (PriceBook Book, bool Fetching) GetStatus()
+        {
+            lock (Gate) return (published, isFetching);
+        }
         private static long activationGeneration;
         private static CancellationTokenSource? activeCancellation;
         private static Task<bool>? activeTask;
@@ -147,10 +156,10 @@ namespace NinjaPricer
 
         private sealed record FetchSettings(int Source, string League, int RefreshMinutes, string PluginDirectory, string CachePath, int PreferredSource);
 
-        public static double DivineToExaltedRate { get; private set; } = 80.0;
-        public static int LoadedItemCount { get; private set; }
-        public static DateTime LastFetchUtc => lastFetchTime;
-        public static bool IsFetching => isFetching;
+        public static double DivineToExaltedRate => published.DivineToExaltedRate;
+        public static int LoadedItemCount => published.ItemCount;
+        public static DateTime LastFetchUtc => published.LastFetchUtc;
+        public static bool IsFetching { get { lock (Gate) return isFetching; } }
         public static bool IsFailingOver { get { lock (Gate) return isFailingOver; } }
         public static bool IsUsingFallback { get { lock (Gate) return activeSource != configuredSource; } }
         public static string ActiveSourceName { get { lock (Gate) return SourceName(activeSource); } }
@@ -160,6 +169,24 @@ namespace NinjaPricer
         public static int ConsecutiveFailureCount { get { lock (Gate) return consecutiveFailureCount; } }
         public static DateTime NextRetryUtc { get { lock (Gate) return nextRetryUtc; } }
         public static bool ShouldShowFailureWarning { get { lock (Gate) return consecutiveFailureCount >= 3; } }
+
+        internal static object GetDiagnostics(bool registered)
+        {
+            lock (Gate)
+            {
+                var book = published;
+                return new
+                {
+                    registered, book.Revision, book.ItemCount, book.LastFetchUtc,
+                    CacheAgeSeconds = book.LastFetchUtc == DateTime.MinValue ? (double?)null :
+                        Math.Max(0, (DateTime.UtcNow - book.LastFetchUtc).TotalSeconds),
+                    ConfiguredSource = SourceName(configuredSource), ActiveSource = book.Source,
+                    UsingFallback = activeSource != configuredSource, isFetching, isFailingOver,
+                    consecutiveFailureCount, lastFailureKind, nextRetryUtc, lastFetchMs, lastPersistMs,
+                    joinedRefreshes, pendingRefresh,
+                };
+            }
+        }
 
         public static string GetFailureWarningText(DateTime utcNow)
         {
@@ -184,12 +211,22 @@ namespace NinjaPricer
 
         public static void Configure(int priceSource, string league, int refreshIntervalMinutes)
         {
+            var source = priceSource == SourcePoeNinja ? SourcePoeNinja : SourcePoe2Scout;
+            var normalizedLeague = BoundString(string.IsNullOrWhiteSpace(league)
+                ? NinjaPricerSettingsNormalizer.DefaultLeague : league.Trim());
+            var refresh = Math.Clamp(refreshIntervalMinutes, 1, 120);
             lock (Gate)
             {
-                var source = priceSource == SourcePoeNinja ? SourcePoeNinja : SourcePoe2Scout;
-                var normalizedLeague = BoundString(string.IsNullOrWhiteSpace(league)
-                    ? NinjaPricerSettingsNormalizer.DefaultLeague : league.Trim());
-                var refresh = Math.Clamp(refreshIntervalMinutes, 1, 120);
+                if (source == configuredSource && normalizedLeague == configuredLeague)
+                {
+                    configuredRefreshMinutes = refresh;
+                    return;
+                }
+            }
+
+            lock (CommitGate)
+            lock (Gate)
+            {
                 var identityChanged = source != configuredSource ||
                     !string.Equals(normalizedLeague, configuredLeague, StringComparison.Ordinal);
                 configuredSource = source;
@@ -200,7 +237,7 @@ namespace NinjaPricer
                     activeSource = source;
                     isFailingOver = false;
                     activationGeneration++;
-                    ClearPublishedDataLocked();
+                    published = EmptyBook();
                     ResetFailureHealthLocked();
                     if (isFetching)
                     {
@@ -216,26 +253,29 @@ namespace NinjaPricer
 
         public static void Initialize(string pluginDirectory)
         {
+            long generation;
+            lock (CommitGate)
             lock (Gate)
             {
                 enabled = true;
-                activationGeneration++;
+                generation = ++activationGeneration;
                 pluginDir = pluginDirectory;
                 cacheFilePath = Path.Combine(pluginDirectory, "price_cache.json");
-            }
-
-            if (TryLoadCacheFromDisk())
-            {
-                if (NeedsPathIndexRebuild() ||
-                    DateTime.UtcNow - lastFetchTime >= TimeSpan.FromMinutes(configuredRefreshMinutes))
+                if (isFetching)
                 {
-                    StartFetch();
+                    pendingRefresh = true;
+                    return;
                 }
-
-                return;
             }
 
-            StartFetch();
+            var loaded = TryLoadCacheFromDisk(generation);
+            lock (Gate)
+            {
+                if (!enabled || generation != activationGeneration || isFetching) return;
+                if (!loaded || published.NeedsPathIndexRebuild ||
+                    DateTime.UtcNow - LastFetchUtc >= TimeSpan.FromMinutes(configuredRefreshMinutes))
+                    StartFetchLocked();
+            }
         }
 
         public static void RefreshIfNeeded()
@@ -248,7 +288,7 @@ namespace NinjaPricer
                 {
                     if (now < nextRetryUtc) return;
                 }
-                else if (now - lastFetchTime < TimeSpan.FromMinutes(configuredRefreshMinutes))
+                else if (now - LastFetchUtc < TimeSpan.FromMinutes(configuredRefreshMinutes))
                 {
                     return;
                 }
@@ -277,48 +317,21 @@ namespace NinjaPricer
             lock (Gate)
             {
                 if (!enabled) return;
-                // Configure() already starts (or queues) the one fetch needed for a source/league change.
-                // Its UI call uses ignoreCooldown=true; do not turn that same active fetch into a duplicate.
+                // Configure alone queues a replacement for an obsolete in-flight identity.
                 if (isFetching)
                 {
-                    if (!ignoreCooldown) pendingRefresh = true;
+                    joinedRefreshes++;
                     return;
                 }
-                if (!ignoreCooldown && DateTime.UtcNow - lastFetchTime < TimeSpan.FromSeconds(30)) return;
+                if (!ignoreCooldown && DateTime.UtcNow - LastFetchUtc < TimeSpan.FromSeconds(30)) return;
                 pluginDir = pluginDirectory;
                 cacheFilePath = Path.Combine(pluginDirectory, "price_cache.json");
                 StartFetchLocked();
             }
         }
 
-        public static bool TryResolveDisplayName(string internalPathBasename, out string displayName)
-        {
-            lock (Gate)
-            {
-                return TryResolveDisplayNameCore(internalPathBasename, out displayName);
-            }
-        }
-
-        private static bool TryResolveDisplayNameCore(string internalPathBasename, out string displayName)
-        {
-            displayName = string.Empty;
-            if (string.IsNullOrWhiteSpace(internalPathBasename)) return false;
-
-            if (DefaultPathBasenames.TryGetValue(NormalizeKey(internalPathBasename), out var defaultName))
-            {
-                displayName = defaultName;
-                return true;
-            }
-
-            if (pathBasenameToItemName.TryGetValue(NormalizeKey(internalPathBasename), out var resolvedName) &&
-                !string.IsNullOrWhiteSpace(resolvedName))
-            {
-                displayName = resolvedName;
-                return true;
-            }
-
-            return false;
-        }
+        public static bool TryResolveDisplayName(string internalPathBasename, out string displayName) =>
+            published.TryResolveDisplayName(internalPathBasename, out displayName);
 
         public static bool IsGenericLookupName(string? name)
         {
@@ -330,68 +343,24 @@ namespace NinjaPricer
             return false;
         }
 
-        public static bool HasPriceDataForName(string? name)
-        {
-            lock (Gate)
-            {
-                return HasPriceDataForNameUnlocked(name);
-            }
-        }
+        public static bool HasPriceDataForName(string? name) => published.HasPriceDataForName(name);
 
-        private static bool HasPriceDataForNameUnlocked(string? name)
-        {
-            if (string.IsNullOrWhiteSpace(name))
-            {
-                return false;
-            }
+        public static double GetDivineValue(PoeNinjaPrice price) =>
+            price == null ? 0 : price.PriceChaos / published.ChaosPerDivine;
 
-            var key = NormalizeKey(name);
-            if (key.Length == 0)
-            {
-                return false;
-            }
+        public static double GetChaosPerDivine() => published.ChaosPerDivine;
 
-            return flatPricesChaos.ContainsKey(key) || uniqueListingsByName.ContainsKey(key);
-        }
-
-        public static double GetDivineValue(PoeNinjaPrice price)
-        {
-            if (price == null) return 0;
-            if (chaosPerDivine <= 0) return 0;
-            return price.PriceChaos / chaosPerDivine;
-        }
-
-        public static double GetChaosPerDivine()
-        {
-            lock (Gate)
-            {
-                return chaosPerDivine;
-            }
-        }
-
-        public static double GetChaosPerExalted()
-        {
-            lock (Gate)
-            {
-                return chaosPerExalted;
-            }
-        }
+        public static double GetChaosPerExalted() => published.ChaosPerExalted;
 
         public static (double Value, string Currency) GetDisplayPrice(PoeNinjaPrice price, int displayCurrency)
         {
             if (price == null) return (0, "divine");
-
-            if (displayCurrency == 2)
-                return (Math.Round(price.PriceChaos, 1), "chaos");
-
-            if (displayCurrency == 1)
+            return displayCurrency switch
             {
-                var ex = chaosPerExalted > 0 ? price.PriceChaos / chaosPerExalted : price.Price;
-                return (Math.Round(ex, 1), "ex");
-            }
-
-            var div = chaosPerDivine > 0 ? price.PriceChaos / chaosPerDivine : price.Price;
-            return (Math.Round(div, 3), "divine");
+                2 => (Math.Round(price.PriceChaos, 1), "chaos"),
+                1 => (Math.Round(price.PriceChaos / published.ChaosPerExalted, 1), "ex"),
+                _ => (Math.Round(price.PriceChaos / published.ChaosPerDivine, 3), "divine"),
+            };
         }
 
         public static PoeNinjaPrice? GetPrice(
@@ -401,107 +370,93 @@ namespace NinjaPricer
             string? fullItemPath = null,
             string? scoutText = null)
         {
-            if (string.IsNullOrWhiteSpace(itemName) &&
-                string.IsNullOrWhiteSpace(internalPathBasename) &&
-                string.IsNullOrWhiteSpace(scoutText) &&
-                (mods == null || mods.Count == 0))
-            {
-                return null;
-            }
+            var book = published;
+            var chaos = book.LookupChaos(itemName, mods, internalPathBasename, fullItemPath, scoutText);
+            return FromChaos(chaos, book.ChaosPerDivine, book.ChaosPerExalted);
+        }
 
-            lock (Gate)
+        // Takes exclusive ownership of validated dictionaries. No reference to the mutable
+        // serialization model escapes, and a refresh always builds new dictionaries.
+        internal sealed class PriceBook(PriceCacheSnapshot data)
+        {
+            internal long Revision { get; } = Interlocked.Increment(ref nextRevision);
+            internal string Source { get; } = SourceName(data.PriceSource);
+            internal string League => data.League;
+            internal DateTime LastFetchUtc => data.LastFetchUtc;
+            internal int ItemCount { get; } = data.FlatPricesChaos.Count + data.UniqueListings.Values.Sum(v => v.Count);
+            internal bool NeedsPathIndexRebuild => data.PathBasenameToItemName.Count == 0 && ItemCount > 0;
+            internal double ChaosPerDivine => data.ChaosPerDivine;
+            internal double ChaosPerExalted => data.ChaosPerExalted;
+            internal double DivineToExaltedRate => ItemCount == 0 ? 80.0 : ChaosPerDivine / ChaosPerExalted;
+
+            internal bool TryResolveDisplayName(string basename, out string displayName)
             {
-                foreach (var candidate in BuildNameCandidates(itemName, internalPathBasename, fullItemPath, scoutText))
+                var key = NormalizeKey(basename);
+                if (DefaultPathBasenames.TryGetValue(key, out var name) ||
+                    data.PathBasenameToItemName.TryGetValue(key, out name))
                 {
-                    if (!HasPriceDataForNameUnlocked(candidate))
-                    {
-                        continue;
-                    }
-
-                    var direct = LookupPrice(candidate, mods);
-                    if (direct != null) return direct;
-
-                    if (mods != null && mods.Count > 0)
-                    {
-                        var byMods = LookupByModsForName(candidate, mods);
-                        if (byMods != null) return byMods;
-                    }
+                    displayName = name;
+                    return true;
                 }
 
-                return null;
+                displayName = string.Empty;
+                return false;
             }
-        }
 
-        private static List<string> BuildNameCandidates(
-            string itemName,
-            string? internalPathBasename,
-            string? fullItemPath,
-            string? scoutText)
-        {
-            var candidates = new List<string>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            void add(string? value)
+            internal bool HasPriceDataForName(string? name)
             {
-                if (string.IsNullOrWhiteSpace(value)) return;
-                var trimmed = value.Trim();
-                if (IsGenericLookupName(trimmed)) return;
-                if (seen.Add(trimmed)) candidates.Add(trimmed);
+                if (string.IsNullOrWhiteSpace(name)) return false;
+                var key = NormalizeKey(name);
+                return key.Length > 0 && (data.FlatPricesChaos.ContainsKey(key) || data.UniqueListings.ContainsKey(key));
             }
 
-            void addPathBasename(string? basename)
+            internal double LookupChaos(string itemName, IReadOnlyList<string>? mods,
+                string? internalPathBasename, string? fullItemPath, string? scoutText)
             {
-                if (string.IsNullOrWhiteSpace(basename)) return;
-                if (TryResolveDisplayNameCore(basename, out var mapped))
-                    add(mapped);
-                add(basename);
+                if (ItemCount == 0 || (string.IsNullOrWhiteSpace(itemName) &&
+                    string.IsNullOrWhiteSpace(internalPathBasename) && string.IsNullOrWhiteSpace(scoutText) &&
+                    (mods == null || mods.Count == 0))) return 0;
+
+                // Preserve priority without constructing the full candidate list (most
+                // lookups hit the first candidate and need no path resolution at all).
+                double ByName(string? name)
+                {
+                    if (IsGenericLookupName(name)) return 0;
+                    var key = NormalizeKey(name!);
+                    if (key.Length == 0) return 0;
+                    data.FlatPricesChaos.TryGetValue(key, out var price);
+                    if (mods is { Count: > 0 } && data.UniqueListings.TryGetValue(key, out var listings))
+                        price = Math.Max(price, ResolveUniquePrice(listings, mods));
+                    return price;
+                }
+
+                double ByPath(string? basename)
+                {
+                    if (string.IsNullOrWhiteSpace(basename)) return 0;
+                    if (TryResolveDisplayName(basename, out var mapped))
+                    {
+                        var price = ByName(mapped);
+                        if (price > 0) return price;
+                    }
+                    return ByName(basename);
+                }
+
+                var result = ByName(scoutText);
+                if (result > 0) return result;
+                result = ByPath(internalPathBasename);
+                if (result > 0) return result;
+                if (!string.IsNullOrWhiteSpace(fullItemPath))
+                {
+                    foreach (var segment in fullItemPath.AsSpan().Split('/'))
+                    {
+                        var part = fullItemPath.AsSpan(segment);
+                        if (part.IsEmpty || part.Equals(internalPathBasename, StringComparison.OrdinalIgnoreCase)) continue;
+                        result = ByPath(part.ToString());
+                        if (result > 0) return result;
+                    }
+                }
+                return string.Equals(itemName, scoutText, StringComparison.OrdinalIgnoreCase) ? 0 : ByName(itemName);
             }
-
-            add(scoutText);
-            addPathBasename(internalPathBasename);
-
-            if (!string.IsNullOrWhiteSpace(fullItemPath))
-            {
-                foreach (var segment in fullItemPath.Split('/', StringSplitOptions.RemoveEmptyEntries))
-                    addPathBasename(segment);
-            }
-
-            add(itemName);
-            return candidates;
-        }
-
-        private static PoeNinjaPrice? LookupPrice(string itemName, IReadOnlyList<string>? mods)
-        {
-            if (string.IsNullOrWhiteSpace(itemName)) return null;
-
-            var chaosFromUnique = 0.0;
-            if (mods != null && mods.Count > 0 &&
-                uniqueListingsByName.TryGetValue(NormalizeKey(itemName), out var listings) && listings.Count > 0)
-            {
-                chaosFromUnique = ResolveUniquePrice(listings, mods);
-            }
-
-            flatPricesChaos.TryGetValue(NormalizeKey(itemName), out var chaosFromFlat);
-
-            // Scout unique rows can be far below poe.ninja / trade (e.g. cheap uniques). Prefer the higher estimate.
-            var chaos = Math.Max(chaosFromUnique, chaosFromFlat);
-            if (chaos > 0) return FromChaos(chaos);
-
-            return null;
-        }
-
-        private static PoeNinjaPrice? LookupByModsForName(string itemName, IReadOnlyList<string> mods)
-        {
-            if (string.IsNullOrWhiteSpace(itemName) || mods == null || mods.Count == 0) return null;
-            if (!uniqueListingsByName.TryGetValue(NormalizeKey(itemName), out var listings) || listings.Count == 0)
-                return null;
-
-            var best = PickBestListingByMods(listings, mods);
-            if (best == null) return null;
-
-            flatPricesChaos.TryGetValue(NormalizeKey(itemName), out var chaosFromFlat);
-            var chaos = Math.Max(best.PriceChaos, chaosFromFlat);
-            return chaos > 0 ? FromChaos(chaos) : null;
         }
 
         private static double ResolveUniquePrice(List<UniquePriceListing> listings, IReadOnlyList<string>? mods)
@@ -613,7 +568,7 @@ namespace NinjaPricer
             return s;
         }
 
-        private static PoeNinjaPrice? FromChaos(double chaosValue)
+        private static PoeNinjaPrice? FromChaos(double chaosValue, double chaosPerDivine, double chaosPerExalted)
         {
             if (chaosValue <= 0) return null;
 
@@ -638,42 +593,18 @@ namespace NinjaPricer
             return price;
         }
 
-        private static bool NeedsPathIndexRebuild()
+        private static PriceBook EmptyBook() => new(new PriceCacheSnapshot
         {
-            lock (Gate)
-            {
-                return pathBasenameToItemName.Count == 0 &&
-                       (flatPricesChaos.Count > 0 || uniqueListingsByName.Count > 0);
-            }
-        }
-
-        private static void ClearPublishedDataLocked()
-        {
-            flatPricesChaos = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-            uniqueListingsByName = new Dictionary<string, List<UniquePriceListing>>(StringComparer.OrdinalIgnoreCase);
-            pathBasenameToItemName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            lastFetchTime = DateTime.MinValue;
-            LoadedItemCount = 0;
-            chaosPerDivine = 12.0;
-            chaosPerExalted = 0.1;
-            DivineToExaltedRate = 80.0;
-        }
+            PriceSource = configuredSource, League = configuredLeague,
+            ChaosPerDivine = 12, ChaosPerExalted = .1,
+        });
 
         private static void ResetFailureHealthLocked()
         {
+            lastFailureKind = string.Empty;
             lastFetchError = string.Empty;
             consecutiveFailureCount = 0;
             nextRetryUtc = DateTime.MinValue;
-        }
-
-        private static void StartFetch()
-        {
-            lock (Gate)
-            {
-                enabled = true;
-                if (isFetching) { pendingRefresh = true; return; }
-                StartFetchLocked();
-            }
         }
 
         private static void StartFetchLocked()
@@ -686,11 +617,13 @@ namespace NinjaPricer
             fetchingSource = settings.Source;
             isFailingOver = false;
             var token = activeCancellation.Token;
-            activeTask = Task.Run(() => FetchPricesAsync(settings, generation, token));
+            var rates = new RatePair(published.ChaosPerDivine, published.ChaosPerExalted);
+            activeTask = Task.Run(() => FetchPricesAsync(settings, generation, rates, token));
         }
 
         public static void Shutdown()
         {
+            lock (CommitGate)
             lock (Gate)
             {
                 enabled = false;
@@ -700,16 +633,18 @@ namespace NinjaPricer
             }
         }
 
-        private static async Task<bool> FetchPricesAsync(FetchSettings settings, long generation, CancellationToken token)
+        private static async Task<bool> FetchPricesAsync(FetchSettings settings, long generation, RatePair initial, CancellationToken token)
         {
+            var started = Stopwatch.GetTimestamp();
+            long persistStarted = 0;
             var success = false;
             try
             {
                 var flat = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
                 var uniques = new Dictionary<string, List<UniquePriceListing>>(StringComparer.OrdinalIgnoreCase);
                 var pathNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                double divChaos = chaosPerDivine;
-                double exChaos = chaosPerExalted;
+                double divChaos = initial.DivChaos;
+                double exChaos = initial.ExChaos;
 
                 async Task<RatePair> FetchProvider(FetchSettings attempt, bool enrichScout = true)
                 {
@@ -765,29 +700,16 @@ namespace NinjaPricer
                     pathNames.Clear();
                     result = await FetchProvider(settings, enrichScout: false).ConfigureAwait(false);
                 }
-                divChaos = result.DivChaos;
-                exChaos = result.ExChaos;
-
-                var fetchedAt = DateTime.UtcNow;
-                lock (Gate)
+                token.ThrowIfCancellationRequested();
+                lock (Gate) if (!enabled || generation != activationGeneration) return false;
+                var snapshot = new PriceCacheSnapshot
                 {
-                    token.ThrowIfCancellationRequested();
-                    if (!enabled || generation != activationGeneration) return false;
-                    ValidateFetched(flat, uniques, pathNames, divChaos, exChaos);
-                    if (!SaveCacheToDisk(settings, generation, token, flat, uniques, pathNames, divChaos, exChaos, fetchedAt)) return false;
-                    flatPricesChaos = flat;
-                    uniqueListingsByName = uniques;
-                    pathBasenameToItemName = pathNames;
-                    chaosPerDivine = divChaos > 0 ? divChaos : chaosPerDivine;
-                    chaosPerExalted = exChaos > 0 ? exChaos : chaosPerExalted;
-                    if (chaosPerExalted > 0)
-                        DivineToExaltedRate = chaosPerDivine / chaosPerExalted;
-                    LoadedItemCount = flat.Count + uniques.Values.Sum(v => v.Count);
-                    lastFetchTime = fetchedAt;
-                    activeSource = settings.Source;
-                    ResetFailureHealthLocked();
-                }
-                success = true;
+                    CacheVersion = CacheSchemaVersion, PriceSource = settings.Source, PreferredPriceSource = settings.PreferredSource,
+                    League = settings.League, LastFetchUtc = DateTime.UtcNow, ChaosPerDivine = result.DivChaos,
+                    ChaosPerExalted = result.ExChaos, FlatPricesChaos = flat, UniqueListings = uniques, PathBasenameToItemName = pathNames,
+                };
+                persistStarted = Stopwatch.GetTimestamp();
+                success = SaveAndPublish(settings, generation, token, snapshot);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -800,7 +722,8 @@ namespace NinjaPricer
                     if (enabled && generation == activationGeneration)
                     {
                         consecutiveFailureCount++;
-                        lastFetchError = $"{ex.GetType().Name}: {ex.Message}";
+                        lastFailureKind = ex.GetType().Name;
+                        lastFetchError = $"{lastFailureKind}: {ex.Message}";
                         nextRetryUtc = DateTime.UtcNow + CalculateRetryDelay(
                             consecutiveFailureCount,
                             settings.Source,
@@ -814,6 +737,11 @@ namespace NinjaPricer
             {
                 lock (Gate)
                 {
+                    if (generation == activationGeneration)
+                    {
+                        lastFetchMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                        lastPersistMs = persistStarted == 0 ? 0 : Stopwatch.GetElapsedTime(persistStarted).TotalMilliseconds;
+                    }
                     isFetching = false;
                     isFailingOver = false;
                     if (enabled && pendingRefresh)
@@ -1248,13 +1176,20 @@ namespace NinjaPricer
             return Regex.Replace(key.Trim().ToLowerInvariant(), @"[^a-z0-9]+", "");
         }
 
-        private static bool TryLoadCacheFromDisk()
+        private static bool TryLoadCacheFromDisk(long generation)
         {
-            if (string.IsNullOrEmpty(cacheFilePath) || !File.Exists(cacheFilePath)) return false;
+            string path;
+            PriceBook previous;
+            lock (Gate)
+            {
+                path = cacheFilePath;
+                previous = published;
+            }
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
 
             try
             {
-                var snapshot = JsonConvert.DeserializeObject<PriceCacheSnapshot>(ReadBoundedCacheFile(cacheFilePath));
+                var snapshot = JsonConvert.DeserializeObject<PriceCacheSnapshot>(ReadBoundedCacheFile(path));
 
                 // Written by a different (older) plugin version, or missing required data: discard it
                 // entirely so we never trust a stale-schema cache. A fresh fetch rebuilds it.
@@ -1265,27 +1200,18 @@ namespace NinjaPricer
 
                 // Valid cache, but for a different source/league than currently selected — leave the file
                 // (the next fetch overwrites it) and just fall through to refetch.
-                if ((snapshot.PreferredPriceSource ?? snapshot.PriceSource) != configuredSource) return false;
                 if (snapshot.PriceSource is not (SourcePoeNinja or SourcePoe2Scout)) return false;
-                if (!string.Equals(snapshot.League, configuredLeague, StringComparison.OrdinalIgnoreCase)) return false;
                 ValidateCacheSnapshot(snapshot);
-
+                snapshot.UniqueListings ??= new(StringComparer.OrdinalIgnoreCase);
+                snapshot.PathBasenameToItemName ??= new(StringComparer.OrdinalIgnoreCase);
+                var book = new PriceBook(snapshot);
                 lock (Gate)
                 {
-                    flatPricesChaos = new Dictionary<string, double>(snapshot.FlatPricesChaos, StringComparer.OrdinalIgnoreCase);
-                    uniqueListingsByName = snapshot.UniqueListings != null
-                        ? new Dictionary<string, List<UniquePriceListing>>(snapshot.UniqueListings, StringComparer.OrdinalIgnoreCase)
-                        : new Dictionary<string, List<UniquePriceListing>>(StringComparer.OrdinalIgnoreCase);
-                    pathBasenameToItemName = snapshot.PathBasenameToItemName != null
-                        ? new Dictionary<string, string>(snapshot.PathBasenameToItemName, StringComparer.OrdinalIgnoreCase)
-                        : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                    chaosPerDivine = snapshot.ChaosPerDivine > 0 ? snapshot.ChaosPerDivine : chaosPerDivine;
-                    chaosPerExalted = snapshot.ChaosPerExalted > 0 ? snapshot.ChaosPerExalted : chaosPerExalted;
-                    if (chaosPerExalted > 0)
-                        DivineToExaltedRate = chaosPerDivine / chaosPerExalted;
-                    lastFetchTime = snapshot.LastFetchUtc;
+                    if (!enabled || generation != activationGeneration || published != previous || isFetching ||
+                        (snapshot.PreferredPriceSource ?? snapshot.PriceSource) != configuredSource ||
+                        !string.Equals(snapshot.League, configuredLeague, StringComparison.OrdinalIgnoreCase)) return false;
+                    published = book;
                     activeSource = snapshot.PriceSource;
-                    LoadedItemCount = flatPricesChaos.Count + uniqueListingsByName.Values.Sum(v => v.Count);
                 }
 
                 return true;
@@ -1312,36 +1238,39 @@ namespace NinjaPricer
             return System.Text.Encoding.UTF8.GetString(buffer.GetBuffer(), 0, checked((int)buffer.Length));
         }
 
-        private static bool SaveCacheToDisk(FetchSettings settings, long generation, CancellationToken token,
-            Dictionary<string, double> flat, Dictionary<string, List<UniquePriceListing>> uniques,
-            Dictionary<string, string> paths, double div, double ex, DateTime fetchedAt)
+        private static bool SaveAndPublish(FetchSettings settings, long generation, CancellationToken token, PriceCacheSnapshot snapshot)
         {
             if (string.IsNullOrEmpty(settings.CachePath)) return false;
-
-            var snapshot = new PriceCacheSnapshot
-            {
-                CacheVersion = CacheSchemaVersion, PriceSource = settings.Source, PreferredPriceSource = settings.PreferredSource, League = settings.League,
-                LastFetchUtc = fetchedAt, ChaosPerDivine = div, ChaosPerExalted = ex,
-                FlatPricesChaos = new(flat, StringComparer.OrdinalIgnoreCase),
-                UniqueListings = new(uniques, StringComparer.OrdinalIgnoreCase),
-                PathBasenameToItemName = new(paths, StringComparer.OrdinalIgnoreCase),
-            };
-
-            token.ThrowIfCancellationRequested();
-            lock (Gate) if (!enabled || generation != activationGeneration) return false;
+            var book = new PriceBook(snapshot);
             var json = JsonConvert.SerializeObject(snapshot, Formatting.Indented);
             if (System.Text.Encoding.UTF8.GetByteCount(json) > MaxCacheBytes) throw new InvalidDataException("Cache exceeds size limit.");
             Directory.CreateDirectory(Path.GetDirectoryName(settings.CachePath) ?? settings.PluginDirectory);
             var temp = settings.CachePath + ".tmp-" + Guid.NewGuid().ToString("N");
+            bool moved = false;
             try
             {
                 File.WriteAllText(temp, json);
-                token.ThrowIfCancellationRequested();
-                lock (Gate) if (!enabled || generation != activationGeneration) return false;
-                File.Move(temp, settings.CachePath, true);
+                lock (CommitGate)
+                {
+                    token.ThrowIfCancellationRequested();
+                    lock (Gate) if (!enabled || generation != activationGeneration) return false;
+                    File.Move(temp, settings.CachePath, true);
+                    moved = true;
+                    lock (Gate)
+                    {
+                        published = book;
+                        activeSource = settings.Source;
+                        ResetFailureHealthLocked();
+                    }
+                }
                 return true;
             }
-            finally { try { if (File.Exists(temp)) File.Delete(temp); } catch { } }
+            finally
+            {
+                try { if (!moved) File.Delete(temp); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
         }
 
         private static bool IsProviderFailure(Exception ex) =>
@@ -1420,9 +1349,10 @@ namespace NinjaPricer
                 Http.Dispose(); Http = new HttpClient(handler);
                 RequestTimeout = TimeSpan.FromSeconds(10);
                 activeSource = configuredSource; fetchingSource = configuredSource; isFailingOver = false;
-                flatPricesChaos = new(StringComparer.OrdinalIgnoreCase); uniqueListingsByName = new(StringComparer.OrdinalIgnoreCase); pathBasenameToItemName = new(StringComparer.OrdinalIgnoreCase);
-                lastFetchTime = DateTime.MinValue; ResetFailureHealthLocked();
-                LoadedItemCount = 0; chaosPerDivine = 12; chaosPerExalted = .1;
+                published = EmptyBook();
+                ResetFailureHealthLocked();
+                joinedRefreshes = 0;
+                lastFetchMs = lastPersistMs = 0;
                 enabled = true; pendingRefresh = false; isFetching = false; activeTask = null; activationGeneration++;
                 pluginDir = string.Empty; cacheFilePath = string.Empty;
             }
@@ -1433,15 +1363,16 @@ namespace NinjaPricer
             lock (Gate)
             {
                 pluginDir = directory; cacheFilePath = Path.Combine(directory, "price_cache.json");
-                if (isFetching) { pendingRefresh = true; return activeTask!; }
+                if (isFetching) return activeTask!;
                 StartFetchLocked(); return activeTask!;
             }
         }
 
         internal static bool TryLoadCacheForTests(string path)
         {
-            lock (Gate) cacheFilePath = path;
-            return TryLoadCacheFromDisk();
+            long generation;
+            lock (Gate) { cacheFilePath = path; generation = activationGeneration; }
+            return TryLoadCacheFromDisk(generation);
         }
 
         internal static async Task WaitForIdleForTests()

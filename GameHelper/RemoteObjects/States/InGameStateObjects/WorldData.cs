@@ -21,12 +21,15 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
     {
         private IntPtr areaDetailsPtrCache = IntPtr.Zero;
         /// <summary>
-        ///     Wrapper for the World-to-Screen matrix. Wrapped in a sealed record
+        ///     Wrapper for the World-to-Screen matrix. Wrapped in a sealed class
         ///     so we can swap it atomically via Volatile.Write — a 64-byte struct
         ///     write is not atomic on x64, which produces torn matrices for
         ///     concurrent WorldToScreen readers (audit F-131).
         /// </summary>
-        private sealed record MatrixSnap(Matrix4x4 M);
+        private sealed class MatrixSnap(Matrix4x4 matrix)
+        {
+            public readonly Matrix4x4 M = matrix;
+        }
         private MatrixSnap matrixSnap = new(Matrix4x4.Identity);
 
         /// <summary>
@@ -48,80 +51,51 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
         /// <param name="worldPosition">3D world position of the entity.</param>
         /// <param name="height">height value (e.g. terrain heigh or entity Z axis)</param>
         /// <returns>screen location of the entity.</returns>
-        public Vector2 WorldToScreen(StdTuple3D<float> worldPosition, float height)
-        {
-            if (this.Address == IntPtr.Zero)
-            {
-                return Vector2.Zero;
-            }
+        public Vector2 WorldToScreen(StdTuple3D<float> worldPosition, float height) =>
+            this.WorldToScreen(new Vector2(worldPosition.X, worldPosition.Y), height);
 
-            var snap = System.Threading.Volatile.Read(ref this.matrixSnap);
-            var matrix = snap.M;
-
-            Vector2 result = Vector2.Zero;
-            double[] tmpResult = [0, 0, 0, 0];
-            double[] temp0 = [worldPosition.X, worldPosition.Y, height, 1.0f];
-
-            for (var i = 0; i < 4; i++)
-            {
-                tmpResult[i] = 0;
-                for (var j = 0; j < 4; j++)
-                {
-                    tmpResult[i] += matrix[j, i] * temp0[j];
-                }
-            }
-
-            for (var i = 0; i < 4; i++)
-            {
-                tmpResult[i] /= tmpResult[3];
-            }
-
-            tmpResult[0] = (tmpResult[0] + 1.0f) * (Core.Process.WindowArea.Width / 2.0f);
-            tmpResult[1] = (1.0f - tmpResult[1]) * (Core.Process.WindowArea.Height / 2.0f);
-            result.X = (float)Math.Round(tmpResult[0], 6, MidpointRounding.ToNegativeInfinity);
-            result.Y = (float)Math.Round(tmpResult[1], 6, MidpointRounding.ToNegativeInfinity);
-            return result;
-        }
+        /// <summary>Projects a world position, returning zero if projection is unavailable.</summary>
+        public Vector2 WorldToScreen(Vector2 worldPosition, float height) =>
+            this.TryWorldToScreen(worldPosition, height, out var screen) ? screen : Vector2.Zero;
 
         /// <summary>
-        ///     Converts the World position to Screen location.
+        /// Projects a point in front of the camera. Off-screen coordinates are valid:
+        /// callers can clip the entire bar or line instead of discarding its anchor.
         /// </summary>
-        /// <param name="worldPosition">3D world position of the entity.</param>
-        /// <param name="height">height value (e.g. terrain heigh or entity Z axis)</param>
-        /// <returns>screen location of the entity.</returns>
-        public Vector2 WorldToScreen(Vector2 worldPosition, float height)
+        public bool TryWorldToScreen(Vector2 worldPosition, float height, out Vector2 screen)
         {
+            screen = default;
             if (this.Address == IntPtr.Zero)
             {
-                return Vector2.Zero;
+                return false;
             }
 
-            var snap = System.Threading.Volatile.Read(ref this.matrixSnap);
-            var matrix = snap.M;
-
-            Vector2 result = Vector2.Zero;
-            double[] tmpResult = [0, 0, 0, 0];
-            double[] temp0 = [worldPosition.X, worldPosition.Y, height, 1.0f];
-
-            for (var i = 0; i < 4; i++)
+            ref readonly var matrix = ref System.Threading.Volatile.Read(ref this.matrixSnap).M;
+            double x = worldPosition.X, y = worldPosition.Y, z = height;
+            var w = x * matrix.M14 + y * matrix.M24 + z * matrix.M34 + matrix.M44;
+            if (!(w > 0) || !double.IsFinite(w))
             {
-                tmpResult[i] = 0;
-                for (var j = 0; j < 4; j++)
-                {
-                    tmpResult[i] += matrix[j, i] * temp0[j];
-                }
+                return false;
             }
 
-            for (var i = 0; i < 4; i++)
+            var window = Core.Process.WindowArea;
+            if (window.Width <= 0 || window.Height <= 0)
             {
-                tmpResult[i] /= tmpResult[3];
+                return false;
             }
 
-            tmpResult[0] = (tmpResult[0] + 1.0f) * (Core.Process.WindowArea.Width / 2.0f);
-            tmpResult[1] = (1.0f - tmpResult[1]) * (Core.Process.WindowArea.Height / 2.0f);
-            result.X = (float)Math.Round(tmpResult[0], 6, MidpointRounding.ToNegativeInfinity);
-            result.Y = (float)Math.Round(tmpResult[1], 6, MidpointRounding.ToNegativeInfinity);
-            return result;
+            // Preserve the original double-precision dot products and pixel rounding.
+            var clipX = x * matrix.M11 + y * matrix.M21 + z * matrix.M31 + matrix.M41;
+            var clipY = x * matrix.M12 + y * matrix.M22 + z * matrix.M32 + matrix.M42;
+            var sx = (float)Math.Round((clipX / w + 1) * (window.Width / 2f), 6, MidpointRounding.ToNegativeInfinity);
+            var sy = (float)Math.Round((1 - clipY / w) * (window.Height / 2f), 6, MidpointRounding.ToNegativeInfinity);
+            if (!float.IsFinite(sx) || !float.IsFinite(sy))
+            {
+                return false;
+            }
+
+            screen = new Vector2(sx, sy);
+            return true;
         }
 
         /// <summary>

@@ -73,13 +73,21 @@ namespace GameHelper.Cache
             {
                 if (!this.cache.ContainsKey(address))
                 {
+                    if (!Core.Process.Handle.TryReadMemory<UiElementBaseOffset>(address, out var data) ||
+                        (data.Self != IntPtr.Zero && data.Self != address))
+                        return;
+
+                    var parent = new UiElementBase(address, this, initialize: false);
+                    this.cache.Add(address, parent);
+                    this.cachedSnapshot = null;
                     try
                     {
-                        this.cache.Add(address, new(address, this));
-                        this.cachedSnapshot = null;
+                        parent.InitializeCachedParent(data);
                     }
                     catch (Exception e)
                     {
+                        this.cache.Remove(address);
+                        this.cachedSnapshot = null;
                         Console.WriteLine($"Failed to add the UiElement Parent in the cache. 0x{address.ToInt64():X} due to {e}");
                     }
                 }
@@ -142,19 +150,13 @@ namespace GameHelper.Cache
             // self-pointer before updating: if it's no longer a Ui element, prune it instead of
             // re-assigning its Address — the forceUpdate setter would otherwise throw "not a Ui
             // Element" and spam the log every frame for every stale entry.
-            var stale = new ConcurrentBag<IntPtr>();
+            ConcurrentBag<IntPtr>? stale = null;
             void UpdateParent(KeyValuePair<IntPtr, UiElementBase> data)
             {
                 try
                 {
-                    var offsets = Core.Process.Handle.ReadMemory<UiElementBaseOffset>(data.Key);
-                    if (offsets.Self != IntPtr.Zero && offsets.Self != data.Key)
-                    {
-                        stale.Add(data.Key);
-                        return;
-                    }
-
-                    data.Value.Address = data.Key;
+                    if (!data.Value.RefreshCachedParent(data.Key))
+                        System.Threading.LazyInitializer.EnsureInitialized(ref stale).Add(data.Key);
                 }
                 catch (Exception e)
                 {
@@ -174,7 +176,7 @@ namespace GameHelper.Cache
                 }, UpdateParent);
             }
 
-            if (!stale.IsEmpty)
+            if (stale is not null)
             {
                 lock (this.cache)
                 {

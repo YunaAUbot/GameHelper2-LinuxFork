@@ -30,6 +30,10 @@ namespace AutoHotKeyTrigger.ProfileManager
         private ConditionType newConditionType = ConditionType.AILMENT;
         private readonly Stopwatch cooldownStopwatch = Stopwatch.StartNew();
 
+        internal int? LastConditionIndex { get; private set; }
+        internal bool CoolingDown { get; private set; }
+        internal bool Triggered { get; private set; }
+
         [JsonProperty("Conditions", NullValueHandling = NullValueHandling.Ignore)]
         private readonly List<DynamicCondition> conditions = new();
 
@@ -129,13 +133,27 @@ namespace AutoHotKeyTrigger.ProfileManager
         /// <param name="logger"></param>
         public void Execute(Action<string> logger)
         {
-            if (this.Enabled && this.Evaluate())
+            this.LastConditionIndex = null;
+            this.CoolingDown = false;
+            this.Triggered = false;
+            if (!this.Enabled) return;
+            if (!(this.cooldownStopwatch.Elapsed.TotalSeconds > this.delayBetweenRuns))
             {
-                if (MiscHelper.KeyUp(this.Key))
-                {
-                    logger($"{this.Key} is pressed.");
-                    this.cooldownStopwatch.Restart();
-                }
+                this.CoolingDown = true;
+                return;
+            }
+
+            for (var i = 0; i < this.conditions.Count; i++)
+            {
+                this.LastConditionIndex = i;
+                if (!this.conditions[i].Evaluate()) return;
+            }
+
+            if (MiscHelper.KeyUp(this.Key))
+            {
+                this.Triggered = true;
+                logger($"{this.Key} is pressed.");
+                this.cooldownStopwatch.Restart();
             }
         }
 
@@ -200,23 +218,6 @@ namespace AutoHotKeyTrigger.ProfileManager
         private void Swap(int i, int j)
         {
             (this.conditions[i], this.conditions[j]) = (this.conditions[j], this.conditions[i]);
-        }
-
-        /// <summary>
-        ///     Checks the specified conditions, shortcircuiting on the first unsatisfied one
-        /// </summary>
-        /// <returns>true if all the rules conditions are true otherwise false.</returns>
-        private bool Evaluate()
-        {
-            if (this.cooldownStopwatch.Elapsed.TotalSeconds > this.delayBetweenRuns)
-            {
-                if (this.conditions.TrueForAll(x => x.Evaluate()))
-                {
-                    return true;
-                }
-            }
-
-            return false;
         }
 
         private void DrawCooldownWidget()
@@ -318,10 +319,7 @@ namespace AutoHotKeyTrigger.ProfileManager
                         }
 
                         ImGui.SameLine();
-                        var evaluationResult = this.conditions[i].Evaluate();
-                        ImGui.TextColored(
-                            evaluationResult ? new Vector4(0, 1, 0, 1) : new Vector4(1, 0, 0, 1),
-                            evaluationResult ? AhkText.T("condition.true", "(true)") : AhkText.T("condition.false", "(false)"));
+                        this.conditions[i].DrawResult(expanded: false);
                     }
 
                     ImGui.PopID();

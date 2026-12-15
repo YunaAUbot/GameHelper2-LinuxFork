@@ -12,7 +12,8 @@ namespace Atlas2
     /// <summary>Prices named rewards through the shared provider, without owning network requests.</summary>
     internal sealed class RitualRewardPricing
     {
-        private readonly Dictionary<string, RewardPrice> prices = new(StringComparer.Ordinal);
+        private Dictionary<string, RewardPrice> prices = new(StringComparer.Ordinal);
+        internal int PricedRewardCount => this.prices.Count;
         private IPriceProvider lastProvider;
         private DateTime nextRefresh;
         private bool wasEnabled;
@@ -29,42 +30,46 @@ namespace Atlas2
             this.wasEnabled = enabled;
             this.lastProvider = provider;
             this.nextRefresh = now.AddSeconds(5);
+            if (!enabled || provider == null)
+            {
+                bool hadPrices = this.prices.Count != 0;
+                this.prices.Clear();
+                return hadPrices;
+            }
+
             var updated = new Dictionary<string, RewardPrice>(StringComparer.Ordinal);
             var quotes = new Dictionary<string, PriceQuote>(StringComparer.Ordinal);
-            if (enabled && provider != null)
+            foreach (var label in labels)
             {
-                foreach (var label in labels)
+                if (!TryMap(label, out var name, out var quantity, out var unitOnly)) continue;
+                try
                 {
-                    if (!TryMap(label, out var name, out var quantity, out var unitOnly)) continue;
-                    try
+                    if (!quotes.TryGetValue(name, out var quote))
                     {
-                        if (!quotes.TryGetValue(name, out var quote))
-                        {
-                            var query = new PriceQuery(name, Array.Empty<string>(), string.Empty, string.Empty, name);
-                            if (!provider.TryGetPrice(query, out quote)) quote = null;
-                            quotes[name] = quote;
-                        }
+                        var query = new PriceQuery(name, Array.Empty<string>(), string.Empty, string.Empty, name);
+                        if (!provider.TryGetPrice(query, out quote)) quote = null;
+                        quotes[name] = quote;
+                    }
 
-                        if (quote == null || quote.ExaltedValue <= 0 || string.IsNullOrWhiteSpace(quote.SourceName)) continue;
-                        // Reject implausible scores too large to safely sum across a route.
-                        var weight = checked(quote.ExaltedValue * quantity);
-                        if (weight <= decimal.MaxValue / 1000000m)
-                            updated[label] = new RewardPrice(weight, unitOnly);
-                    }
-                    catch (Exception)
-                    {
-                        // A stopped/reloading provider must never break Atlas rendering.
-                        quotes[name] = null;
-                    }
+                    if (quote == null || quote.ExaltedValue <= 0 || string.IsNullOrWhiteSpace(quote.SourceName)) continue;
+                    // Reject implausible scores too large to safely sum across a route.
+                    var weight = checked(quote.ExaltedValue * quantity);
+                    if (weight <= decimal.MaxValue / 1000000m)
+                        updated[label] = new RewardPrice(weight, unitOnly);
+                }
+                catch (Exception)
+                {
+                    // A stopped/reloading provider must never break Atlas rendering.
+                    quotes[name] = null;
                 }
             }
 
-            bool changed = updated.Count != this.prices.Count;
+            var previous = this.prices;
+            this.prices = updated;
+            if (updated.Count != previous.Count) return true;
             foreach (var pair in updated)
-                if (!this.prices.TryGetValue(pair.Key, out var old) || old != pair.Value) changed = true;
-            this.prices.Clear();
-            foreach (var pair in updated) this.prices.Add(pair.Key, pair.Value);
-            return changed;
+                if (!previous.TryGetValue(pair.Key, out var old) || old != pair.Value) return true;
+            return false;
         }
 
         internal decimal GetWeight(string label, IReadOnlyDictionary<string, int> manual) =>

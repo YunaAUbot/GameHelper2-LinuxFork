@@ -40,6 +40,12 @@
 
     </None>
 
+    <None Update="SkillIcons.png;SkillIcons.json">
+
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+
+    </None>
+
     <None Update="icons\*.png">
 
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
@@ -83,6 +89,7 @@
     <Copy SourceFiles="$(OutDir)$(TargetName)$(TargetExt);$(OutDir)$(TargetName).pdb"
           DestinationFolder="$(PluginDest)"
           SkipUnchangedFiles="true" />
+    <Copy SourceFiles="SkillIcons.png;SkillIcons.json" DestinationFolder="$(PluginDest)" SkipUnchangedFiles="true" />
 
     <ItemGroup>
       <_PluginConfigFiles Include="$(OutDir)config\**\*" />

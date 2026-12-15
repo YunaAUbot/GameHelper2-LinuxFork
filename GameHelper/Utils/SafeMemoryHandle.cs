@@ -375,12 +375,13 @@ namespace GameHelper.Utils
 
             var head = this.ReadMemory<StdMapNode<TKey, TValue>>(nativeContainer.Head);
             var parent = this.ReadMemory<StdMapNode<TKey, TValue>>(head.Parent);
-            var first64Childrens = new Queue<StdMapNode<TKey, TValue>>(64);
+            var first64Childrens = new Queue<StdMapNode<TKey, TValue>>((int)Math.Min(64, nativeContainer.Size));
 
             // processing first 63 nodes will gives us 64 childrens
             // in the first64Childrens list (assuming there is no node with just 1 child).
             // TODO: Benchmark 64 childrens
             var totalChildrenProcessed = processSubTree(first64Childrens, parent, 64);
+            if (first64Childrens.Count == 0) return totalChildrenProcessed;
 
             // then Parallel.ForEach loop will process those 32 childrens in parallel
             Parallel.ForEach(first64Childrens,

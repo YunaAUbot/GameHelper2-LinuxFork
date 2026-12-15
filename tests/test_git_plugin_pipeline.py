@@ -21,6 +21,8 @@ def reload_probe(root, app):
  project = root/'reload-probe'; project.mkdir()
  (project/'Probe.csproj').write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup></Project>')
  (project/'Program.cs').write_text((ROOT/'tests/GitPluginReloadProbe/Probe.cs').read_text().replace('// PRODUCTION_METHODS', '\n'.join(methods)))
+ (project/'PluginAssemblyLoadContext.cs').write_bytes((ROOT/'GameHelper/Plugin/PluginAssemblyLoadContext.cs').read_bytes())
+ (project/'GameProcessDetails.cs').write_text('namespace GameOffsets; public sealed class GameProcessDetails { }')
  dotnet = os.environ.get('DOTNET', 'dotnet')
  subprocess.run([dotnet, 'build', str(project), '-c', 'Release', '--nologo', '-v:q'], check=True, capture_output=True)
  process = subprocess.Popen([dotnet, str(project/'bin/Release/net10.0/Probe.dll'), str(app/'Plugins')], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -29,7 +31,10 @@ def reload_probe(root, app):
 
 def reload(process):
  process.stdin.write('reload\n'); process.stdin.flush()
- return process.stdout.readline().strip()
+ line = process.stdout.readline().strip()
+ while line.startswith('[PManager] Loaded '):
+  line = process.stdout.readline().strip()
+ return line
 
 def close_probe(process):
  process.stdin.close()

@@ -58,12 +58,16 @@ These variables affect only GameHelper2, not the already-running game. `GAMEHELP
 - Managed lifecycle: `GameHelper2.renderer.log` beside `GameHelper.exe`
 - Native GL vendor/renderer/version: `/tmp/gamehelper2-gpu-renderer.log`
 - Native input transitions: `/tmp/gamehelper2-gpu-input.log`
+- Slow frames: rotating `Diagnostics/slow-frame-*.json` reports in the runtime directory
+- Local build identity: `local-build-manifest.json`; DevBridge reports whether loaded modules match it. Plugins updated individually can legitimately differ from the last local build.
+
+The native overlay has separate FPS limits for foreground, background and minimized windows under **Miscellaneous Config**. These change presentation frequency, not the plugin update frequency.
 
 If the native helper cannot start, GameHelper2 closes instead of leaving an opaque Wine overlay over the game. The helper also exits when its heartbeat becomes stale.
 
 ## Current limitations
 
-The native protocol transfers the ImGui font atlas and untextured primitives. Arbitrary plugin textures are not transferred yet; texture-heavy passive plugins can therefore show black fallback primitives even though core settings and text overlays render correctly. Treat those plugins as packaged compatibility candidates until each receives an in-game visual test.
+The native protocol transfers the ImGui font atlas, untextured primitives and bounded plugin textures. A texture is drawn after the native renderer acknowledges it. Use the existing Windows backend only for diagnosis, not as the supported Linux renderer.
 
 ## Provenance
 

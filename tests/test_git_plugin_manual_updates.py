@@ -36,6 +36,17 @@ class ManualUpdates(fixtures.Folders):
    old=(target/'Fixture.dll').read_bytes(); (target/'Fixture.dll').write_bytes(b'MZchanged')
    with self.assertRaises(w.InstallError): self.worker.activate()
    (target/'Fixture.dll').write_bytes(old)
+ def test_changed_host_blocks_staged_build(self):
+  source,stage=self.stage()
+  proof=json.loads((stage/w.MANIFEST).read_text())
+  (self.app/'GameHelper.dll').write_bytes(b'old host')
+  proof['hostSha256']=w.sha256(self.app/'GameHelper.dll')
+  w.atomic(stage/w.MANIFEST,proof)
+  (self.app/'GameHelper.dll').write_bytes(b'new host')
+  with self.assertRaisesRegex(w.InstallError,'Host changed'):
+   self.worker.activate()
+  self.assertEqual(source['pending']['token'],json.loads((self.target/w.STATE).read_text())['pending']['token'])
+  self.assertTrue(stage.is_dir())
  def test_preference_changed_after_staging_survives(self):
   source,stage=self.stage()
   self.worker.handle_request(dict(action='toggle',id=source['id'],update=False))

@@ -216,8 +216,10 @@ public sealed class FetchSafetyTests : IDisposable
         Assert.Equal(requestCount, handler.Requests.Count);
     }
 
-    [Fact]
-    public async Task ForcedIdentityRefreshDoesNotQueueADuplicateActiveFetch()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RefreshDoesNotQueueADuplicateActiveFetch(bool ignoreCooldown)
     {
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -232,7 +234,7 @@ public sealed class FetchSafetyTests : IDisposable
         var fetch = PriceFetcher.RunFetchForTests(this.directory);
         await started.Task;
 
-        PriceFetcher.ForceRefresh(this.directory, ignoreCooldown: true);
+        PriceFetcher.ForceRefresh(this.directory, ignoreCooldown);
         release.TrySetResult();
         Assert.True(await fetch);
         await PriceFetcher.WaitForIdleForTests();
@@ -436,6 +438,25 @@ public sealed class FetchSafetyTests : IDisposable
         {
             "UniqueArmours", "UniqueAccessories", "UniqueCharms", "UniqueWeapons", "UniqueFlasks", "UniqueJewels",
         }, stashTypes);
+    }
+
+    [Fact]
+    public async Task PublishedBookRetainsRatesAndPricesAcrossRefreshes()
+    {
+        var payload = NinjaCurrencyExchange();
+        PriceFetcher.ResetForTests(new StubHandler((_, _) => Response(payload)));
+        PriceFetcher.Configure(PriceFetcher.SourcePoeNinja, "Test", 5);
+        Assert.True(await PriceFetcher.RunFetchForTests(this.directory));
+        var first = PriceFetcher.Published;
+        payload = payload.Replace("\"primaryValue\":50", "\"primaryValue\":100");
+        Assert.True(await PriceFetcher.RunFetchForTests(this.directory));
+        var next = PriceFetcher.Published;
+
+        Assert.True(next.Revision > first.Revision);
+        Assert.Equal(25, first.ChaosPerDivine, 6);
+        Assert.Equal(25, first.LookupChaos("Divine Orb", null, null, null, null), 6);
+        Assert.Equal(50, next.ChaosPerDivine, 6);
+        Assert.Equal(50, next.LookupChaos("Divine Orb", null, null, null, null), 6);
     }
 
     [Fact]

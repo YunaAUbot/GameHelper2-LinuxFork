@@ -10,10 +10,9 @@ using GameHelper.Plugin.Price;
 using ImGuiNET;
 using Newtonsoft.Json;
 
-public sealed class NinjaPricerCore : PCore<NinjaPricerSettings>
+public sealed class NinjaPricerCore : PCore<NinjaPricerSettings>, IDiagnosticProvider
 {
     private ProviderRegistration? registration;
-    private NinjaPriceProvider? adapter;
     private string registrationStatus = "Disabled";
 
     private string SettingPathname => Path.Join(this.DllDirectory, "config", "settings.txt");
@@ -25,8 +24,7 @@ public sealed class NinjaPricerCore : PCore<NinjaPricerSettings>
         Directory.CreateDirectory(this.DllDirectory);
         PriceFetcher.Configure(this.Settings.PriceSource, this.Settings.League, this.Settings.RefreshIntervalMin);
 
-        this.adapter = new NinjaPriceProvider(() => this.Settings, this.DllDirectory);
-        this.registration = new ProviderRegistration(this, this.adapter);
+        this.registration = new ProviderRegistration(this, new NinjaPriceProvider(this.DllDirectory));
         if (!this.registration.Register())
         {
             var incumbent = PriceProviderRegistry.Current?.Status.ProviderName ?? "another plugin";
@@ -50,8 +48,9 @@ public sealed class NinjaPricerCore : PCore<NinjaPricerSettings>
         }
 
         this.registration = null;
-        this.adapter = null;
     }
+
+    public object GetDiagnostics() => PriceFetcher.GetDiagnostics(this.registration?.IsRegistered == true);
 
     public override void DrawUI()
     {

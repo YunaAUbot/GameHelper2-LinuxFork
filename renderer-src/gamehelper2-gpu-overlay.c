@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <GL/gl.h>
 #include <GL/glx.h>
 #include <X11/Xatom.h>
@@ -21,6 +22,7 @@
 #include <math.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -36,6 +38,8 @@
 #define MOUSE_INPUT_MAGIC 0x31494e45u
 #define KEY_INPUT_MAGIC 0x314b4e45u
 #define KEYBOARD_MODE_MAGIC 0x314b5345u
+#define WINDOW_STATE_MAGIC 0x31575345u /* ESW1, NativeWindowState */
+enum window_state { FOREGROUND, BACKGROUND, MINIMIZED };
 #define SHUTDOWN_MAGIC 0x31545845u /* EXT1, authenticated deliberate exit */
 #define AUTH_MAGIC 0x31485541u
 #define READY_MAGIC 0x31594452u
@@ -72,24 +76,93 @@ static int parse_duration(const char *text,double *duration){char *end=NULL;errn
 static int valid_dimensions(int width, int height) { return width>0&&height>0&&width<=MAX_OVERLAY_DIMENSION&&height<=MAX_OVERLAY_DIMENSION; }
 static int valid_geometry(int x,int y,int width,int height){return x>=MIN_OVERLAY_POSITION&&x<=MAX_OVERLAY_POSITION&&y>=MIN_OVERLAY_POSITION&&y<=MAX_OVERLAY_POSITION&&valid_dimensions(width,height);}
 static Window find_named_window(Display *d, Window root, const char *title) { char *name=NULL; if(XFetchName(d,root,&name)>0 && name){int match=!strcmp(name,title);XFree(name);if(match)return root;} Window r,p,*children=NULL,found=None;unsigned count=0;if(!XQueryTree(d,root,&r,&p,&children,&count))return None;for(unsigned i=0;i<count&&!found;i++)found=find_named_window(d,children[i],title);if(children)XFree(children);return found; }
-static int poe_geometry(Display *d, int screen, int *x, int *y, int *width, int *height) {
-    Atom list_atom=XInternAtom(d,"_NET_CLIENT_LIST",False), actual; int format; unsigned long count,after; unsigned char *raw=NULL;
-    if(XGetWindowProperty(d,RootWindow(d,screen),list_atom,0,4096,False,XA_WINDOW,&actual,&format,&count,&after,&raw)!=Success || !raw) return 0;
-    Window *windows=(Window*)raw; int found=0;
-    for(unsigned long i=0;i<count;i++) { char *name=NULL; if(XFetchName(d,windows[i],&name)>0 && name) { if(strcmp(name,"Path of Exile 2")==0) { XWindowAttributes a; Window child; int rx,ry; if(XGetWindowAttributes(d,windows[i],&a) && XTranslateCoordinates(d,windows[i],RootWindow(d,screen),0,0,&rx,&ry,&child) && valid_geometry(rx,ry,a.width,a.height)) { *x=rx;*y=ry;*width=a.width;*height=a.height;found=1; } XFree(name);break; } XFree(name); } }
-    XFree(raw); if(found)return 1;
-    Window poe=find_named_window(d,RootWindow(d,screen),"Path of Exile 2");
-    if(poe){XWindowAttributes a;Window child;int rx,ry;if(XGetWindowAttributes(d,poe,&a)&&XTranslateCoordinates(d,poe,RootWindow(d,screen),0,0,&rx,&ry,&child)&&valid_geometry(rx,ry,a.width,a.height)){*x=rx;*y=ry;*width=a.width;*height=a.height;return 1;}}
-    return 0;
+static Window poe_window(Display *d, Window root) {
+    Atom list_atom=XInternAtom(d,"_NET_CLIENT_LIST",False), actual;
+    int format;
+    unsigned long count,after;
+    unsigned char *raw=NULL;
+    Window result=None;
+    if(XGetWindowProperty(d,root,list_atom,0,4096,False,XA_WINDOW,&actual,&format,&count,&after,&raw)==Success &&
+       raw && actual==XA_WINDOW && format==32) {
+        Window *windows=(Window*)raw;
+        for(unsigned long i=0;i<count && !result;i++) {
+            char *name=NULL;
+            if(XFetchName(d,windows[i],&name)>0 && name) {
+                if(!strcmp(name,"Path of Exile 2"))result=windows[i];
+                XFree(name);
+            }
+        }
+    }
+    if(raw)XFree(raw);
+    return result ? result : find_named_window(d,root,"Path of Exile 2");
 }
-/* TCP may split one ImGui frame across reads.  Once its four-byte length has
- * arrived, wait for the rest rather than discarding a partial payload; the
- * managed side writes every payload atomically to this local connection. */
-static int read_exact(int fd, void *out, size_t bytes) { unsigned char *p=out;while(bytes) { ssize_t n=recv(fd,p,bytes,0); if(n>0){p+=n;bytes-=(size_t)n;continue;} if(n==0)return 0; if(errno==EINTR)continue; if(errno==EAGAIN||errno==EWOULDBLOCK)return -1; return -1;} return 1; }
+
+/* Wine's own overlay HWND is deliberately hidden; only the game window
+ * indicates whether a lower presentation rate is appropriate. */
+static int poe_geometry(Display *d, int screen, Window focus_window, int *state,
+                        int *x, int *y, int *width, int *height) {
+    Window root=RootWindow(d,screen), poe=poe_window(d,root), child;
+    XWindowAttributes a;
+    int rx,ry;
+    *state=FOREGROUND;
+    if(!poe || !XGetWindowAttributes(d,poe,&a) ||
+       !XTranslateCoordinates(d,poe,root,0,0,&rx,&ry,&child) || !valid_geometry(rx,ry,a.width,a.height))return 0;
+    *x=rx; *y=ry; *width=a.width; *height=a.height;
+    if(a.map_state!=IsViewable) { *state=MINIMIZED; return 1; }
+
+    Atom actual, active_atom=XInternAtom(d,"_NET_ACTIVE_WINDOW",False);
+    int format;
+    unsigned long count,after;
+    unsigned char *raw=NULL;
+    Window active=None;
+    if(XGetWindowProperty(d,root,active_atom,0,1,False,XA_WINDOW,&actual,&format,&count,&after,&raw)==Success &&
+       raw && actual==XA_WINDOW && format==32 && count==1) {
+        active=*(Window*)raw;
+    } else {
+        int revert;
+        XGetInputFocus(d,&active,&revert);
+    }
+    if(raw)XFree(raw);
+    if(active!=poe && (!focus_window || active!=focus_window)) {
+        *state=BACKGROUND;
+        /* Some compositors keep minimized windows mapped for live previews. */
+        Atom hidden=XInternAtom(d,"_NET_WM_STATE_HIDDEN",False);
+        raw=NULL;
+        if(XGetWindowProperty(d,poe,XInternAtom(d,"_NET_WM_STATE",False),0,64,False,XA_ATOM,&actual,&format,&count,&after,&raw)==Success &&
+           raw && actual==XA_ATOM && format==32) {
+            for(unsigned long i=0;i<count;i++)if(((Atom*)raw)[i]==hidden)*state=MINIMIZED;
+        }
+        if(raw)XFree(raw);
+    }
+    return 1;
+}
+
+/* TCP may split the length, header and payload at any byte boundary. */
+static int read_exact(int fd, void *out, size_t bytes, int owner_fd) {
+    unsigned char *p=out;
+    while(bytes) {
+        struct pollfd reads[2]={{.fd=fd,.events=POLLIN},{.fd=owner_fd,.events=POLLIN}};
+        int ready=poll(reads,owner_fd>=0?2:1,1000);
+        if(ready<0&&errno==EINTR)continue;
+        if(ready<=0||(owner_fd>=0&&reads[1].revents))return -1;
+        ssize_t n=recv(fd,p,bytes,MSG_DONTWAIT);
+        if(n>0){p+=n;bytes-=(size_t)n;continue;}
+        if(n==0)return 0;
+        if(errno==EINTR)continue;
+        return -1;
+    }
+    return 1;
+}
 static int write_exact(int fd, const void *data, size_t bytes) { const unsigned char *p=data;while(bytes) { ssize_t n=send(fd,p,bytes,MSG_NOSIGNAL); if(n>0){p+=n;bytes-=(size_t)n;continue;} if(n<0&&errno==EINTR)continue; if(n<0&&(errno==EAGAIN||errno==EWOULDBLOCK))return 0; return 0;} return 1; }
 static int decode_token(const char *hex, unsigned char token[AUTH_TOKEN_BYTES]) { if(strlen(hex)!=AUTH_TOKEN_BYTES*2)return 0; for(size_t i=0;i<AUTH_TOKEN_BYTES;i++){unsigned value;if(sscanf(hex+i*2,"%2x",&value)!=1)return 0;token[i]=(unsigned char)value;}return 1; }
-static int authenticate_client(int fd, const unsigned char token[AUTH_TOKEN_BYTES]) { uint32_t len; unsigned char msg[4+AUTH_TOKEN_BYTES]; if(read_exact(fd,&len,4)<=0||len!=sizeof msg||read_exact(fd,msg,sizeof msg)<=0)return 0; const unsigned char*p=msg;if(u32(&p)!=AUTH_MAGIC)return 0;unsigned diff=0;for(size_t i=0;i<AUTH_TOKEN_BYTES;i++)diff|=p[i]^token[i];if(diff)return 0;uint32_t ready=READY_MAGIC;return write_exact(fd,&ready,sizeof ready); }
-static void set_input(Display *d, Window w, int width, int height, int interactive) { if(interactive&&valid_dimensions(width,height)) { XRectangle r={0,0,(unsigned short)width,(unsigned short)height}; XShapeCombineRectangles(d,w,ShapeInput,0,0,&r,1,ShapeSet,Unsorted); } else XShapeCombineRectangles(d,w,ShapeInput,0,0,NULL,0,ShapeSet,Unsorted); trace_input("mode",interactive,0); XFlush(d); }
+static int authenticate_client(int fd, const unsigned char token[AUTH_TOKEN_BYTES], int owner_fd) { uint32_t len; unsigned char msg[4+AUTH_TOKEN_BYTES]; if(read_exact(fd,&len,4,owner_fd)<=0||len!=sizeof msg||read_exact(fd,msg,sizeof msg,owner_fd)<=0)return 0; const unsigned char*p=msg;if(u32(&p)!=AUTH_MAGIC)return 0;unsigned diff=0;for(size_t i=0;i<AUTH_TOKEN_BYTES;i++)diff|=p[i]^token[i];if(diff)return 0;uint32_t ready=READY_MAGIC;return write_exact(fd,&ready,sizeof ready); }
+static void set_input(Display *d, Window w, int interactive) {
+    /* Only a validated frame may make the overlay clickable. Never capture the
+     * entire desktop while the first interactive frame is still in transit. */
+    if(!interactive)XShapeCombineRectangles(d,w,ShapeInput,0,0,NULL,0,ShapeSet,Unsorted);
+    trace_input("mode",interactive,0);
+    XFlush(d);
+}
 /* The managed side consumes a four-byte byte-count followed by a 20-byte
  * payload: magic, button, down, x, y.  Keep the framing separate from the
  * payload; the earlier five-word buffer overwrote `down` with x and made the
@@ -277,8 +350,10 @@ static void add_input_triangle(Region region, const unsigned char *verts, uint32
 }
 
 static void draw_frame(Display *d, Window window, const unsigned char *p, size_t bytes, int width, int height, GLuint font, struct native_textures *textures, int input_mode) {
-    const unsigned char *end=p+bytes; Region input_region=XCreateRegion(); int valid=0;
-    if(!input_region)return;
+    const unsigned char *end=p+bytes;
+    Region input_region=input_mode ? XCreateRegion() : NULL;
+    int valid=0;
+    if(input_mode&&!input_region)goto cleanup;
     if(bytes<32 || u32(&p)!=FRAME_MAGIC)goto cleanup;
     uint32_t totalv=u32(&p),totali=u32(&p),lists=u32(&p); float display_x=f32(&p),display_y=f32(&p),display_w=f32(&p),display_h=f32(&p);
     if(lists>1048576u||!isfinite(display_x)||!isfinite(display_y)||!isfinite(display_w)||!isfinite(display_h)||display_w<=0||display_h<=0)goto cleanup;
@@ -288,6 +363,11 @@ static void draw_frame(Display *d, Window window, const unsigned char *p, size_t
        not scale them a second time; only account for DisplayPos in clipping. */
     glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0,width,height,0,-1,1); glMatrixMode(GL_MODELVIEW); glLoadIdentity();
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA); glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D,font);
+    /* GLX compatibility context: reference the validated wire buffers directly.
+     * Each indexed draw consumes client memory before the next socket read. */
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    glEnableClientState(GL_COLOR_ARRAY);
     for(uint32_t li=0;li<lists;li++) {
         if((size_t)(end-p)<12) goto cleanup;
         uint32_t nv=u32(&p), ni=u32(&p), nc=u32(&p);
@@ -295,14 +375,18 @@ static void draw_frame(Display *d, Window window, const unsigned char *p, size_t
         if(vb>SIZE_MAX-ib||(size_t)(end-p)<vb+ib)goto cleanup;
         seen_v+=nv;seen_i+=ni;if(seen_v>totalv||seen_i>totali)goto cleanup;
         const unsigned char *verts=p; p+=vb; const uint16_t *idx=(const uint16_t*)p; p+=ib;
+        uint32_t base=UINT32_MAX;
         for(uint32_t ci=0;ci<nc;ci++) {
             if((size_t)(end-p)<36) goto cleanup;
             uint32_t elems=u32(&p), offset=u32(&p), voffset=u32(&p); float x1=f32(&p),y1=f32(&p),x2=f32(&p),y2=f32(&p); uint64_t texture_id=u64(&p);
             if(offset>ni||elems>ni-offset||voffset>nv||!isfinite(x1)||!isfinite(y1)||!isfinite(x2)||!isfinite(y2)||x2<x1||y2<y1||x1-display_x<INT_MIN||x2-display_x>INT_MAX||y1-display_y<INT_MIN||y2-display_y>INT_MAX)goto cleanup;
-            for(uint32_t i=0;i<elems;i++)if((uint32_t)idx[offset+i]>=nv-voffset)goto cleanup;
+            if(!elems)continue;
+            if(nv-voffset<=UINT16_MAX) {
+                for(uint32_t i=0;i<elems;i++)if((uint32_t)idx[offset+i]>=nv-voffset)goto cleanup;
+            }
             struct native_texture *texture=texture_id>1?find_texture(textures,texture_id):NULL;
             if(texture_id>1&&!texture)continue;
-            for (uint32_t i = 0; i + 2 < elems; i += 3) {
+            if(input_mode)for (uint32_t i = 0; i + 2 < elems; i += 3) {
                 add_input_triangle(input_region, verts, nv,
                     (uint32_t)idx[offset+i] + voffset, (uint32_t)idx[offset+i+1] + voffset,
                     (uint32_t)idx[offset+i+2] + voffset, display_x, display_y, width, height);
@@ -317,9 +401,14 @@ static void draw_frame(Display *d, Window window, const unsigned char *p, size_t
             if(texture_id==1) { glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D,font); }
             else if(texture) { glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D,texture->gl); }
             else glDisable(GL_TEXTURE_2D);
-            glBegin(GL_TRIANGLES);
-            for(uint32_t i=0;i<elems;i++) { uint32_t n=(uint32_t)idx[offset+i]+voffset; if(n>=nv)continue; const unsigned char *v=verts+n*20; float px,py,ux,uy; memcpy(&px,v,4);memcpy(&py,v+4,4);memcpy(&ux,v+8,4);memcpy(&uy,v+12,4); glColor4ub(v[16],v[17],v[18],v[19]); glTexCoord2f(ux,uy); glVertex2f(px,py); }
-            glEnd();
+            if(base!=voffset) {
+                const unsigned char *v=verts+(size_t)voffset*20;
+                glVertexPointer(2,GL_FLOAT,20,v);
+                glTexCoordPointer(2,GL_FLOAT,20,v+8);
+                glColorPointer(4,GL_UNSIGNED_BYTE,20,v+16);
+                base=voffset;
+            }
+            glDrawElements(GL_TRIANGLES,(GLsizei)elems,GL_UNSIGNED_SHORT,idx+offset);
         }
     }
     if(seen_v!=totalv||seen_i!=totali||p!=end)goto cleanup;
@@ -327,17 +416,30 @@ static void draw_frame(Display *d, Window window, const unsigned char *p, size_t
        directly to PoE.  This replaces the unreliable GetAsyncKeyState polling
        path with complete ButtonPress/ButtonRelease pairs. */
     if(input_mode) XShapeCombineRegion(d, window, ShapeInput, 0, 0, input_region, ShapeSet);
-    else XShapeCombineRectangles(d,window,ShapeInput,0,0,NULL,0,ShapeSet,Unsorted);
     valid=1;
 cleanup:
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
+    glDisable(GL_SCISSOR_TEST);
     if(!valid) XShapeCombineRectangles(d,window,ShapeInput,0,0,NULL,0,ShapeSet,Unsorted);
-    XDestroyRegion(input_region); XFlush(d);
-    if(!valid)return;
-    glDisable(GL_SCISSOR_TEST); glXSwapBuffers(glXGetCurrentDisplay(),glXGetCurrentDrawable()); (void)totalv;
+    if(input_region)XDestroyRegion(input_region);
+    if(valid)glXSwapBuffers(d,window);
+    else XFlush(d);
 }
 int main(int argc,char **argv) {
-    unsigned char auth_token[AUTH_TOKEN_BYTES]; if(argc!=9){fprintf(stderr,"usage: %s x y width height seconds heartbeat port token\n",argv[0]);return 2;} int x=atoi(argv[1]),y=atoi(argv[2]),width=atoi(argv[3]),height=atoi(argv[4]),port=atoi(argv[7]); double duration=0; if(!valid_geometry(x,y,width,height)||!parse_duration(argv[5],&duration)||port<=0||!decode_token(argv[8],auth_token))return 2;
-    setlocale(LC_CTYPE,""); Display*d=XOpenDisplay(NULL); if(!d){fputs("gpu: XOpenDisplay failed\n",stderr);return 3;} int screen=DefaultScreen(d); poe_geometry(d,screen,&x,&y,&width,&height); int a[]={GLX_X_RENDERABLE,True,GLX_DRAWABLE_TYPE,GLX_WINDOW_BIT,GLX_RENDER_TYPE,GLX_RGBA_BIT,GLX_X_VISUAL_TYPE,GLX_TRUE_COLOR,GLX_RED_SIZE,8,GLX_GREEN_SIZE,8,GLX_BLUE_SIZE,8,GLX_ALPHA_SIZE,8,GLX_DOUBLEBUFFER,True,None};int count;GLXFBConfig*cfgs=glXChooseFBConfig(d,screen,a,&count);XVisualInfo*vi=NULL;GLXFBConfig cfg=NULL;for(int i=0;i<count;i++){XVisualInfo*c=glXGetVisualFromFBConfig(d,cfgs[i]);XRenderPictFormat*f=c?XRenderFindVisualFormat(d,c->visual):NULL;if(f&&f->direct.alphaMask){vi=c;cfg=cfgs[i];break;}if(c)XFree(c);}if(!vi){fputs("gpu: ARGB visual unavailable\n",stderr);return 4;}
+    unsigned char auth_token[AUTH_TOKEN_BYTES]; if(argc!=10){fprintf(stderr,"usage: %s x y width height seconds heartbeat port token owner-pid\n",argv[0]);return 2;} int x=atoi(argv[1]),y=atoi(argv[2]),width=atoi(argv[3]),height=atoi(argv[4]),port=atoi(argv[7]); double duration=0; if(!valid_geometry(x,y,width,height)||!parse_duration(argv[5],&duration)||port<=0||!decode_token(argv[8],auth_token))return 2;
+    char *owner_end=NULL; errno=0; long owner_pid=strtol(argv[9],&owner_end,10);
+    if(errno||owner_end==argv[9]||*owner_end||owner_pid<0||owner_pid>INT_MAX||argv[9][0]<'0'||argv[9][0]>'9')return 2;
+    int owner_fd=-1;
+    if(owner_pid>0) {
+        owner_fd=(int)syscall(SYS_pidfd_open,(pid_t)owner_pid,0);
+        if(owner_fd<0){perror("gpu owner pidfd_open");return 2;}
+    }
+    setlocale(LC_CTYPE,""); Display*d=XOpenDisplay(NULL); if(!d){fputs("gpu: XOpenDisplay failed\n",stderr);return 3;} int screen=DefaultScreen(d);
+    int state=FOREGROUND,last_state=-1;
+    poe_geometry(d,screen,None,&state,&x,&y,&width,&height);
+    int a[]={GLX_X_RENDERABLE,True,GLX_DRAWABLE_TYPE,GLX_WINDOW_BIT,GLX_RENDER_TYPE,GLX_RGBA_BIT,GLX_X_VISUAL_TYPE,GLX_TRUE_COLOR,GLX_RED_SIZE,8,GLX_GREEN_SIZE,8,GLX_BLUE_SIZE,8,GLX_ALPHA_SIZE,8,GLX_DOUBLEBUFFER,True,None};int count;GLXFBConfig*cfgs=glXChooseFBConfig(d,screen,a,&count);XVisualInfo*vi=NULL;GLXFBConfig cfg=NULL;for(int i=0;i<count;i++){XVisualInfo*c=glXGetVisualFromFBConfig(d,cfgs[i]);XRenderPictFormat*f=c?XRenderFindVisualFormat(d,c->visual):NULL;if(f&&f->direct.alphaMask){vi=c;cfg=cfgs[i];break;}if(c)XFree(c);}if(!vi){fputs("gpu: ARGB visual unavailable\n",stderr);return 4;}
     /* A managed _NET_WM_WINDOW_TYPE_DOCK can be placed below an XWayland
        borderless-fullscreen client by KWin.  This renderer is a transient,
        process-owned visual surface, so keep it override-redirect and maintain
@@ -360,12 +462,20 @@ int main(int argc,char **argv) {
         if(grab_error==BadAccess) { fputs("gpu: F12 passive grab unavailable\n",stderr); f12_keycode=0; }
         else if(grab_error) { fputs("gpu: F12 passive grab failed\n",stderr); f12_keycode=0; }
     }
-    int se,er;if(XShapeQueryExtension(d,&se,&er))set_input(d,w,width,height,0);
+    int se,er;if(XShapeQueryExtension(d,&se,&er))set_input(d,w,0);
     GLXContext ctx=glXCreateNewContext(d,cfg,GLX_RGBA_TYPE,NULL,True);if(!ctx||!glXMakeCurrent(d,w,ctx)){fputs("gpu: GLX failed\n",stderr);return 5;}trace_renderer();GLuint font;glGenTextures(1,&font);glBindTexture(GL_TEXTURE_2D,font);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);glPixelStorei(GL_UNPACK_ALIGNMENT,1);
     int listener=socket(AF_INET,SOCK_STREAM,0), client=-1,yes=1;setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof yes);fcntl(listener,F_SETFL,fcntl(listener,F_GETFL,0)|O_NONBLOCK);struct sockaddr_in addr;memset(&addr,0,sizeof addr);addr.sin_family=AF_INET;addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);addr.sin_port=htons(port);if(bind(listener,(struct sockaddr*)&addr,sizeof addr)||listen(listener,1)){perror("gpu bind");return 6;}double started=now_seconds();
     int input_mode=0,shutdown_requested=0; struct keyboard_capture keyboard={0}; struct native_textures textures={0}; struct native_texture_upload texture_upload={0}; double last_valid_heartbeat=wall_seconds(),last_client_seen=0;
+    unsigned char *buf=NULL;
+    size_t capacity=0;
+    double next_geometry=0;
     while(!shutdown_requested&&(duration==0||now_seconds()-started<duration)) {
-        double loop_now=now_seconds();if(client>=0)last_client_seen=loop_now;if(client<0&&input_mode){input_mode=0;set_input(d,w,width,height,0);}int reconnect_grace=last_client_seen>0&&loop_now-last_client_seen<=AUTHENTICATED_RECONNECT_GRACE_SECONDS;
+        if(owner_fd>=0) {
+            struct pollfd owner_poll={.fd=owner_fd,.events=POLLIN,.revents=0};
+            int owner_result=poll(&owner_poll,1,0);
+            if(owner_result>0||(owner_result<0&&errno!=EINTR)){trace_renderer_event("owner-exited",0,client);break;}
+        }
+        double loop_now=now_seconds();if(client>=0)last_client_seen=loop_now;if(client<0&&input_mode){input_mode=0;set_input(d,w,0);}int reconnect_grace=last_client_seen>0&&loop_now-last_client_seen<=AUTHENTICATED_RECONNECT_GRACE_SECONDS;
         double heartbeat_now=wall_seconds();
         double heartbeat_timestamp=heartbeat_timestamp_seconds(argv[6]);
         if(heartbeat_timestamp<0) { trace_renderer_event("explicit-stop",0,client); break; }
@@ -373,11 +483,26 @@ int main(int argc,char **argv) {
             if(heartbeat_now-heartbeat_timestamp>3 && client<0 && !reconnect_grace) { trace_renderer_event("stale-heartbeat",heartbeat_now-heartbeat_timestamp,client); break; }
             last_valid_heartbeat=heartbeat_now;
         } else if(heartbeat_now-last_valid_heartbeat>3 && client<0 && !reconnect_grace) { trace_renderer_event("missing-heartbeat",heartbeat_now-last_valid_heartbeat,client); break; }
-        int heartbeat_x=x,heartbeat_y=y,heartbeat_width=width,heartbeat_height=height;
-        (void)heartbeat_state(argv[6],&heartbeat_x,&heartbeat_y,&heartbeat_width,&heartbeat_height);
-        if(!valid_geometry(heartbeat_x,heartbeat_y,heartbeat_width,heartbeat_height)){heartbeat_x=x;heartbeat_y=y;heartbeat_width=width;heartbeat_height=height;}
-        if(!poe_geometry(d,screen,&x,&y,&width,&height)) { x=heartbeat_x;y=heartbeat_y;width=heartbeat_width;height=heartbeat_height; }
-        if(valid_geometry(x,y,width,height)) { XMoveResizeWindow(d,w,x,y,(unsigned)width,(unsigned)height); XRaiseWindow(d,w); }
+        if(loop_now>=next_geometry) {
+            next_geometry=loop_now+0.05;
+            int px=x,py=y,pw=width,ph=height;
+            if(!poe_geometry(d,screen,keyboard.focus_window,&state,&px,&py,&pw,&ph))
+                (void)heartbeat_state(argv[6],&px,&py,&pw,&ph);
+            if(valid_geometry(px,py,pw,ph) && (px!=x || py!=y || pw!=width || ph!=height)) {
+                x=px; y=py; width=pw; height=ph;
+                XMoveResizeWindow(d,w,x,y,(unsigned)width,(unsigned)height);
+            }
+            XRaiseWindow(d,w);
+        }
+        if(client<0)last_state=-1;
+        else if(last_state!=state) {
+            uint32_t message[6]={20,WINDOW_STATE_MAGIC,(uint32_t)state,0,0,0};
+            if(!write_exact(client,message,sizeof message)) {
+                close_texture_client(d,&client,&keyboard,&texture_upload);
+                continue;
+            }
+            last_state=state;
+        }
         if(keyboard.requested&&!keyboard.active) request_keyboard(d,w,client,&keyboard,1);
         send_pointer_position(d,w,client);
         while(XPending(d)) {
@@ -418,27 +543,35 @@ int main(int argc,char **argv) {
                 trace_input("mouse",button,down); send_mouse(client,button,down,e.xbutton.x,e.xbutton.y);
             }
         }
-        if(client<0) { client=accept(listener,NULL,NULL); if(client>=0){struct timeval timeout={.tv_sec=1,.tv_usec=0};fcntl(client,F_SETFL,fcntl(client,F_GETFL,0)&~O_NONBLOCK);setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof timeout);setsockopt(client,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof timeout);if(!authenticate_client(client,auth_token)){trace_renderer_event("client-auth-failed",0,client);close_client(d,&client,&keyboard);}else XMapRaised(d,w);} usleep(1000); continue; }
-        struct pollfd client_poll={.fd=client,.events=POLLIN,.revents=0};
-        int poll_result=poll(&client_poll,1,50);
+        if(client<0) { client=accept(listener,NULL,NULL); if(client>=0){struct timeval timeout={.tv_sec=1,.tv_usec=0};fcntl(client,F_SETFL,fcntl(client,F_GETFL,0)&~O_NONBLOCK);setsockopt(client,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof timeout);setsockopt(client,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof timeout);if(!authenticate_client(client,auth_token,owner_fd)){trace_renderer_event("client-auth-failed",0,client);close_client(d,&client,&keyboard);}else XMapRaised(d,w);} usleep(1000); continue; }
+        /* X11 input must wake the compositor even at a low present rate. */
+        struct pollfd events[2]={{.fd=client,.events=POLLIN},{.fd=ConnectionNumber(d),.events=POLLIN}};
+        int poll_result=poll(events,2,50);
         if(poll_result<0){if(errno==EINTR)continue;trace_renderer_event("client-poll-error",0,client);close_texture_client(d,&client,&keyboard,&texture_upload);continue;}
         if(poll_result==0)continue;
-        if(!(client_poll.revents&POLLIN)){
-            if(client_poll.revents&(POLLERR|POLLHUP|POLLNVAL)){trace_renderer_event("client-poll-hup",0,client);close_texture_client(d,&client,&keyboard,&texture_upload);}
+        if(!(events[0].revents&POLLIN)){
+            if(events[0].revents&(POLLERR|POLLHUP|POLLNVAL)){trace_renderer_event("client-poll-hup",0,client);close_texture_client(d,&client,&keyboard,&texture_upload);}
             continue;
         }
-        uint32_t len; int rr=read_exact(client,&len,4);
+        uint32_t len; int rr=read_exact(client,&len,4,owner_fd);
         if(rr==0) { trace_renderer_event("client-header-eof",0,client); close_texture_client(d,&client,&keyboard,&texture_upload); continue; }
         if(rr<0) { trace_renderer_event("client-header-timeout",0,client); close_texture_client(d,&client,&keyboard,&texture_upload); continue; }
         if(len<4||len>64*1024*1024) { trace_renderer_event("client-invalid-length",0,client); close_texture_client(d,&client,&keyboard,&texture_upload); continue; }
-        unsigned char *buf=malloc(len); if(!buf) break;
-        rr=read_exact(client,buf,len);
-        if(rr<=0) { trace_renderer_event("client-payload-timeout",0,client); free(buf); close_texture_client(d,&client,&keyboard,&texture_upload); continue; }
+        if(len>capacity) {
+            size_t next=capacity ? capacity : 4096;
+            while(next<len)next*=2;
+            unsigned char *grown=realloc(buf,next);
+            if(!grown)break;
+            buf=grown;
+            capacity=next;
+        }
+        rr=read_exact(client,buf,len,owner_fd);
+        if(rr<=0) { trace_renderer_event("client-payload-timeout",0,client); close_texture_client(d,&client,&keyboard,&texture_upload); continue; }
         if(rr>0) {
             const unsigned char*p=buf;
             if(len>=4) {
                 uint32_t magic=u32(&p);
-                if(len==4&&magic==SHUTDOWN_MAGIC) { free(buf); shutdown_requested=1; break; }
+                if(len==4&&magic==SHUTDOWN_MAGIC) { shutdown_requested=1; break; }
                 else if(magic==FONT_MAGIC&&len>=16) {
                     uint32_t fw=u32(&p),fh=u32(&p),bl=u32(&p);
                     if(fw>0&&fh>0&&fw<=UINT32_MAX/fh&&fw*fh<=UINT32_MAX/4u&&bl==fw*fh*4u&&bl==(uint32_t)(len-16)) { glBindTexture(GL_TEXTURE_2D,font); glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,fw,fh,0,GL_RGBA,GL_UNSIGNED_BYTE,p); }
@@ -450,14 +583,15 @@ int main(int argc,char **argv) {
                     if(finished){accepted=upload_texture(&textures,id,tw,th,total,texture_upload.pixels);reset_texture_upload(&texture_upload);if(!send_texture_ack(client,1,accepted,id))close_texture_client(d,&client,&keyboard,&texture_upload);}
                     else if(!accepted){reset_texture_upload(&texture_upload);if(!send_texture_ack(client,1,0,id))close_texture_client(d,&client,&keyboard,&texture_upload);}
                 } else if(magic==TEXTURE_DELETE_MAGIC&&len==12) { uint64_t id=u64(&p);int success=id>1;if(success){if(texture_upload.id==id)reset_texture_upload(&texture_upload);(void)delete_texture(&textures,id);}if(!send_texture_ack(client,2,success,id))close_texture_client(d,&client,&keyboard,&texture_upload); }
-                else if(len==8&&magic==INPUT_MODE_MAGIC) { input_mode=u32(&p)!=0; set_input(d,w,width,height,input_mode); }
+                else if(len==8&&magic==INPUT_MODE_MAGIC) { input_mode=u32(&p)!=0; set_input(d,w,input_mode); }
                 else if(len==8&&magic==KEYBOARD_MODE_MAGIC) request_keyboard(d,w,client,&keyboard,u32(&p)!=0);
                 else draw_frame(d,w,buf,len,width,height,font,&textures,input_mode);
             }
         }
-        free(buf);
     }
+    free(buf);
     close_texture_client(d,&client,&keyboard,&texture_upload);delete_all_textures(&textures);
+    if(owner_fd>=0)close(owner_fd);
     if(f12_keycode!=0) XUngrabKey(d,f12_keycode,AnyModifier,RootWindow(d,screen));
     if(keyboard.focus_window) XDestroyWindow(d,keyboard.focus_window);
     close(listener);glDeleteTextures(1,&font);glXMakeCurrent(d,None,NULL);glXDestroyContext(d,ctx);XDestroyWindow(d,w);XFree(vi);XFree(cfgs);XCloseDisplay(d);return 0;

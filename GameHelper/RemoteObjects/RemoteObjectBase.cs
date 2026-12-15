@@ -21,7 +21,7 @@ namespace GameHelper.RemoteObjects
     {
         private readonly bool forceUpdate;
         private readonly object updateLock = new();
-        private readonly object updateExecutionLock = new();
+        private protected readonly object updateExecutionLock = new();
         private IntPtr address;
 
         /// <summary>

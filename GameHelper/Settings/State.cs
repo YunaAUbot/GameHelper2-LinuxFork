@@ -158,7 +158,7 @@ namespace GameHelper.Settings
         ///     Gets or sets a value indicating whether to show
         ///     the performance stats or not.
         /// </summary>
-        public bool ShowPerfStats = true;
+        public bool ShowPerfStats = false;
         
         /// <summary>
         ///     Gets or sets a value indicating whether to show PerformanceProfiler window or not.
@@ -210,6 +210,12 @@ namespace GameHelper.Settings
         ///     Gets a value indicating what fps limit the user want.
         /// </summary>
         public int FPSLimit = 60;
+
+        /// <summary>Native overlay presentation limit while the game is in the background.</summary>
+        public int BackgroundFPSLimit = 12;
+
+        /// <summary>Native overlay presentation limit while the game is minimized.</summary>
+        public int MinimizedFPSLimit = 3;
 
         /// <summary>
         ///     Gets a value indicating if user wants to fix taskbar issue or not.

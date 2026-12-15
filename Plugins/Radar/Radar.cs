@@ -15,12 +15,14 @@ namespace Radar
     using Coroutine;
     using GameHelper;
     using GameHelper.CoroutineEvents;
+    using GameHelper.Navigation;
     using GameHelper.Plugin;
     using GameHelper.RemoteEnums;
     using GameHelper.RemoteEnums.Entity;
     using GameHelper.RemoteObjects.Components;
     using Entity = GameHelper.RemoteObjects.States.InGameStateObjects.Entity;
     using GameHelper.Utils;
+    using GameOffsets.Objects.States.InGameState;
     using ImGuiNET;
     using Newtonsoft.Json;
     using SkiaSharp;
@@ -28,7 +30,7 @@ namespace Radar
     /// <summary>
     /// <see cref="Radar"/> plugin.
     /// </summary>
-    public sealed class Radar : PCore<RadarSettings>
+    public sealed class Radar : PCore<RadarSettings>, IDiagnosticProvider
     {
         private const string TempleTgtPrefix = "Metadata/Terrain/Leagues/Incursion/Tiles/Features/Waygates/WaygateDevice";
         private const string LoathsomeMirePath =
@@ -58,6 +60,7 @@ namespace Radar
         private string observedAreaHash = string.Empty;
 
         private string currentAreaName = string.Empty;
+        private EntityPois entityPois = new(null);
         private string tmpTileName = string.Empty;
         private string tmpDisplayName = string.Empty;
         private int tmpTgtSelectionCounter = 0;
@@ -70,17 +73,37 @@ namespace Radar
 
         private IntPtr walkableMapTexture = IntPtr.Zero;
         private Vector2 walkableMapDimension = Vector2.Zero;
+        private MapRaster raster;
+        private string textureStatus = "idle";
+        private int rejectedBudget = -1;
+        private bool mapsVisible;
+        public object GetDiagnostics() => new
+        {
+            mapsVisible, doorRevision,
+            texture = new { status = Settings.DrawWalkableMap ? textureStatus : "disabled", raster.Width, raster.Height },
+            poi = poiWork.GetDiagnostics(), entities = entityWork.GetDiagnostics(), tiles = tileWork.GetDiagnostics(),
+        };
         private readonly Dictionary<string, Vector2> textHalfSizeCache = new(StringComparer.Ordinal);
         private readonly Dictionary<int, Vector2> poiIndexHalfSizeCache = new();
 
         // Pathfinding: cache computed paths and throttle recomputation
         private long nextPoiRecomputeTime = 0;
-        private Dictionary<string, List<Vector2>?> poiPathCache = new();
         private readonly PathWorkCache<string> poiWork = new();
+        private readonly List<(string cacheKey, Vector2 gridPos)> poiSnapshot = new();
+        private static readonly uint[] PoiPalette =
+        [
+            ImGuiHelper.Color(0, 220, 255, 220),
+            ImGuiHelper.Color(255, 200, 0, 220),
+            ImGuiHelper.Color(255, 105, 180, 220),
+            ImGuiHelper.Color(0, 255, 127, 220),
+            ImGuiHelper.Color(255, 99, 71, 220),
+            ImGuiHelper.Color(123, 104, 238, 220),
+            ImGuiHelper.Color(255, 165, 0, 220),
+            ImGuiHelper.Color(50, 205, 50, 220),
+        ];
 
         // Entity pathfinding: cache and throttle for entity-icon-based paths
         private long nextEntityRecomputeTime = 0;
-        private Dictionary<uint, List<Vector2>?> entityPathCache = new();
         private readonly PathWorkCache<uint> entityWork = new();
         private readonly PathWorkCache<string> tileWork = new();
         private HashSet<(int, int)>? cachedDoors;
@@ -90,7 +113,6 @@ namespace Radar
         private CancellationTokenSource trackedCancellation = new();
         private readonly List<(uint entityId, Vector2 gridPos, Vector4 color)> entityPathSnapshot = new();
         private readonly List<(string cacheKey, Vector2 gridPos, Vector4 color)> tileIconPathSnapshot = new();
-        private Dictionary<string, List<Vector2>?> tileIconPathCache = new();
 
         // Path targets the player has gotten close to, remembered per map instance.
         // Keyed by AreaHash (stable across leaving/returning to the same instance,
@@ -188,26 +210,10 @@ namespace Radar
             ImGui.NewLine();
             if (ImGui.Checkbox(this.PluginText.Label("settings.draw_area_map", "Draw Area/Zone Map (maphack)", "RadarDrawAreaMap"), ref this.Settings.DrawWalkableMap))
             {
-                if (this.Settings.DrawWalkableMap)
-                {
-                    if (this.walkableMapTexture == IntPtr.Zero)
-                    {
-                        this.ReloadMapTexture();
-                    }
-                }
-                else
-                {
-                    this.RemoveMapTexture();
-                }
+                this.RemoveMapTexture();
             }
 
-            if (ImGui.ColorEdit4(this.PluginText.Label("settings.drawn_map_color", "Drawn Map Color", "RadarDrawnMapColor"), ref this.Settings.WalkableMapColor))
-            {
-                if (this.walkableMapTexture != IntPtr.Zero)
-                {
-                    this.ReloadMapTexture();
-                }
-            }
+            ImGui.ColorEdit4(this.PluginText.Label("settings.drawn_map_color", "Drawn Map Color", "RadarDrawnMapColor"), ref this.Settings.WalkableMapColor);
 
             ImGui.Separator();
             ImGui.NewLine();
@@ -362,6 +368,7 @@ namespace Radar
         /// <inheritdoc/>
         public override void DrawUI()
         {
+            this.mapsVisible = false;
             var largeMap = Core.States.InGameStateObject.GameUi.LargeMap;
             var miniMap = Core.States.InGameStateObject.GameUi.MiniMap;
             var areaDetails = Core.States.InGameStateObject.CurrentWorldInstance.AreaDetails;
@@ -399,9 +406,20 @@ namespace Radar
             this.poiWork.Pump();
             this.entityWork.Pump();
             this.tileWork.Pump();
-            this.poiPathCache = this.poiWork.Paths;
-            this.entityPathCache = this.entityWork.Paths;
-            this.tileIconPathCache = this.tileWork.Paths;
+
+            var currentAreaInstance = Core.States.InGameStateObject.CurrentAreaInstance;
+            if (!currentAreaInstance.Player.TryGetComponent<Render>(out var playerRender))
+            {
+                return;
+            }
+
+            // Check the spawn position even if the UI or map is still hidden during entry.
+            var playerGrid = playerRender.GridPosition;
+            var trackingPos = new Vector2(playerGrid.X, playerGrid.Y);
+            if (this.Settings.HideReachedPaths || largeMap.IsVisible)
+            {
+                this.CollectPoiPaths(currentAreaInstance.TgtTilesLocations, trackingPos);
+            }
 
             if (this.Settings.DrawWhenForeground && !Core.Process.Foreground)
             {
@@ -426,32 +444,37 @@ namespace Radar
                 this.Settings.CullWindowSize.Y = Core.Process.WindowArea.Size.Height;
             }
 
-            var currentAreaInstance = Core.States.InGameStateObject.CurrentAreaInstance;
-            if (!currentAreaInstance.Player.TryGetComponent<Render>(out var playerRender))
-            {
-                return;
-            }
-
-            var trackingPos = new Vector2(playerRender.GridPosition.X, playerRender.GridPosition.Y);
             var trackingHeight = playerRender.TerrainHeight;
 
-            // Remember supplies before path collection, even when neither map is visible.
-            var lookForPlayerOther = this.Settings.AutoDetectCoopMode || this.Settings.EnableCoopMode;
-            Entity? playerOther = null;
-            foreach (var entry in currentAreaInstance.AwakeEntities)
+            // Only scan awake entities while there are unresolved campaign landmarks.
+            if (this.Settings.ShowImportantPOI && this.entityPois.HasMissing)
             {
-                var entity = entry.Value;
-                if (entity.EntitySubtype == EntitySubtypes.SuppliesChest &&
-                    entity.TryGetComponent<Render>(out var suppliesRender))
+                foreach (var entry in currentAreaInstance.AwakeEntities)
                 {
-                    RecordSuppliesChest(this.trackedNodes, entity, suppliesRender);
-                }
-                else if (lookForPlayerOther && entity.EntitySubtype == EntitySubtypes.PlayerOther)
-                {
-                    playerOther ??= entity;
+                    this.entityPois.Observe(entry.Value);
+                    if (!this.entityPois.HasMissing) break;
                 }
             }
 
+            // Remember supplies before path collection, even when neither map is visible.
+            foreach (var entity in currentAreaInstance.GetEntities(EntitySubtypes.SuppliesChest))
+            {
+                if (entity.TryGetComponent<Render>(out var suppliesRender))
+                    RecordSuppliesChest(this.trackedNodes, entity, suppliesRender);
+            }
+
+            this.RebuildTrackedNodes();
+            var showLarge = largeMap.IsVisible && !Core.States.InGameStateObject.GameUi.WorldMapPanel.IsVisible;
+            var showMini = miniMap.IsVisible;
+            if (!showLarge && !showMini) return;
+            this.mapsVisible = true;
+
+            Entity? playerOther = null;
+            if (this.Settings.AutoDetectCoopMode || this.Settings.EnableCoopMode)
+            {
+                var others = currentAreaInstance.GetEntities(EntitySubtypes.PlayerOther);
+                if (others.Count > 0) playerOther = others[0];
+            }
             if (this.IsLocalCoopActive(playerRender, playerOther != null))
             {
                 if (playerOther != null && playerOther.TryGetComponent<Render>(out var pOtherRender))
@@ -462,9 +485,8 @@ namespace Radar
             }
 
             this.RebuildEntityPaths();
-            this.RebuildTrackedNodes();
 
-            if (largeMap.IsVisible && !Core.States.InGameStateObject.GameUi.WorldMapPanel.IsVisible)
+            if (showLarge)
             {
                 if (this.largeMapDiagonalLength <= 0)
                 {
@@ -497,7 +519,7 @@ namespace Radar
                 ImGui.End();
             }
 
-            if (miniMap.IsVisible)
+            if (showMini)
             {
                 if (this.miniMapDiagonalLength <= 0)
                 {
@@ -588,8 +610,6 @@ namespace Radar
             {
                 this.SwitchReachedPathsToCurrentArea();
             }
-
-            this.GenerateMapTexture();
         }
 
         /// <inheritdoc/>
@@ -630,7 +650,8 @@ namespace Radar
 
             if (this.walkableMapTexture == IntPtr.Zero)
             {
-                return;
+                this.GenerateMapTexture();
+                if (this.walkableMapTexture == IntPtr.Zero) return;
             }
 
             var rectf = new System.Drawing.RectangleF(
@@ -652,14 +673,10 @@ namespace Radar
             p3 += mapCenter;
             p4 += mapCenter;
 
-            if (this.Settings.DrawMapInCull)
-            {
-                ImGui.GetWindowDrawList().AddImageQuad(this.walkableMapTexture, p1, p2, p3, p4);
-            }
-            else
-            {
-                ImGui.GetBackgroundDrawList().AddImageQuad(this.walkableMapTexture, p1, p2, p3, p4);
-            }
+            var draw = this.Settings.DrawMapInCull ? ImGui.GetWindowDrawList() : ImGui.GetBackgroundDrawList();
+            draw.AddImageQuad(this.walkableMapTexture, p1, p2, p3, p4,
+                Vector2.Zero, Vector2.UnitX, Vector2.One, Vector2.UnitY,
+                ImGui.ColorConvertFloat4ToU32(this.Settings.WalkableMapColor));
         }
 
         private void DrawTgtFiles(Vector2 mapCenter, Vector2 trackingPos, float trackingHeight)
@@ -748,7 +765,8 @@ namespace Radar
                 {
                     foreach (var tile in importantTgtsOfCurrentArea)
                     {
-                        if (currentAreaInstance.TgtTilesLocations.TryGetValue(tile.Key, out var locations))
+                        if (currentAreaInstance.TgtTilesLocations.TryGetValue(tile.Key, out var locations) ||
+                            this.entityPois.Locations.TryGetValue(tile.Key, out locations))
                         {
                             var strSize = this.GetTextHalfSize(tile.Value);
                             for (var i = 0; i < locations.Count; i++)
@@ -776,11 +794,54 @@ namespace Radar
             }
         }
 
+        private void CollectPoiPaths(Dictionary<string, List<Vector2>> tiles, Vector2 playerPos)
+        {
+            this.poiSnapshot.Clear();
+            if (!this.Settings.ShowImportantPOI || (!this.Settings.ShowStraightLine && !this.Settings.ShowSmoothPath))
+            {
+                return;
+            }
+
+            void CollectFrom(Dictionary<string, string> tileDict, string prefix)
+            {
+                foreach (var tile in tileDict)
+                {
+                    var terrain = tiles.TryGetValue(tile.Key, out var locations);
+                    if (!terrain && !this.entityPois.Locations.TryGetValue(tile.Key, out locations))
+                    {
+                        continue;
+                    }
+
+                    for (var i = 0; i < locations!.Count; i++)
+                    {
+                        var poiKey = $"{prefix}|{tile.Key}|{i}";
+                        // Terrain targets are tile corners; entity markers are exact positions.
+                        var target = locations[i];
+                        var nearest = terrain
+                            ? Vector2.Clamp(playerPos, target, target + new Vector2(TileStructure.TileToGridConversion))
+                            : target;
+                        this.MarkReachedIfClose(poiKey, playerPos, nearest);
+                        this.poiSnapshot.Add((poiKey, target));
+                    }
+                }
+            }
+
+            if (this.Settings.ImportantTgts.TryGetValue(this.currentAreaName, out var importantTgtsOfCurrentArea))
+            {
+                CollectFrom(importantTgtsOfCurrentArea, "area");
+            }
+
+            if (this.Settings.ImportantTgts.TryGetValue("common", out var importantTgtsOfAllAreas))
+            {
+                CollectFrom(importantTgtsOfAllAreas, "common");
+            }
+        }
+
         private void DrawDirectionLines(Vector2 mapCenter, Vector2 trackingPos, float trackingHeight)
         {
             var showStraight = this.Settings.ShowStraightLine;
             var showSmooth = this.Settings.ShowSmoothPath;
-            if ((!showStraight && !showSmooth) || !this.Settings.ShowImportantPOI)
+            if (this.poiSnapshot.Count == 0)
             {
                 return;
             }
@@ -820,53 +881,8 @@ namespace Radar
             var thickness = this.Settings.DirectionLineThickness;
             const float ArrowSize = 9f;
 
-            // Predefined palette of distinct colors for POI paths, cycled per POI
-            var poiPalette = new[]
-            {
-                ImGuiHelper.Color(0, 220, 255, 220),   // cyan
-                ImGuiHelper.Color(255, 200, 0, 220),    // gold
-                ImGuiHelper.Color(255, 105, 180, 220),  // hot pink
-                ImGuiHelper.Color(0, 255, 127, 220),    // spring green
-                ImGuiHelper.Color(255, 99, 71, 220),    // tomato
-                ImGuiHelper.Color(123, 104, 238, 220),  // medium slate blue
-                ImGuiHelper.Color(255, 165, 0, 220),    // orange
-                ImGuiHelper.Color(50, 205, 50, 220),    // lime green
-            };
             var poiColorIndex = 0;
-
-            // --- Collect POI snapshot ---
-            var poiSnapshot = new List<(string cacheKey, Vector2 gridPos)>();
-
-            void CollectFrom(Dictionary<string, string> tileDict, string prefix)
-            {
-                foreach (var tile in tileDict)
-                {
-                    if (currentAreaInstance.TgtTilesLocations.TryGetValue(tile.Key, out var locations))
-                    {
-                        for (var i = 0; i < locations.Count; i++)
-                        {
-                            var poiKey = $"{prefix}|{tile.Key}|{i}";
-                            this.MarkReachedIfClose(poiKey, pPos, locations[i]);
-                            poiSnapshot.Add((poiKey, locations[i]));
-                        }
-                    }
-                }
-            }
-
-            if (this.Settings.ImportantTgts.TryGetValue(this.currentAreaName, out var importantTgtsOfCurrentArea))
-            {
-                CollectFrom(importantTgtsOfCurrentArea, "area");
-            }
-
-            if (this.Settings.ImportantTgts.TryGetValue("common", out var importantTgtsOfAllAreas))
-            {
-                CollectFrom(importantTgtsOfAllAreas, "common");
-            }
-
-            if (poiSnapshot.Count == 0)
-            {
-                return;
-            }
+            var poiSnapshot = this.poiSnapshot;
 
             // Collect and publish on the render thread; workers only read immutable snapshots.
             var now = Environment.TickCount64;
@@ -879,10 +895,12 @@ namespace Radar
                         walkableData, bytesPerRow, pPos, target, doorOverrides, previous, segments, token));
             }
 
+            var playerScreen = mapCenter + Helper.DeltaInWorldToMapDelta(
+                actualPlayerPos - trackingPos, -trackingHeight + playerRender.TerrainHeight);
             // --- Draw each POI from cache ---
             foreach (var (cacheKey, gridPos) in poiSnapshot)
             {
-                var paletteColor = poiPalette[poiColorIndex % poiPalette.Length];
+                var paletteColor = PoiPalette[poiColorIndex % PoiPalette.Length];
                 poiColorIndex++;
 
                 // Reached POIs aren't recomputed (so the smooth path drops out of the cache),
@@ -904,8 +922,6 @@ namespace Radar
                 var poiFpos = Helper.DeltaInWorldToMapDelta(
                     gridPos - trackingPos, -trackingHeight + poiHeight);
                 var poiScreen = mapCenter + poiFpos;
-                var playerScreen = mapCenter + Helper.DeltaInWorldToMapDelta(
-                    actualPlayerPos - trackingPos, -trackingHeight + playerRender.TerrainHeight);
 
                 // --- Straight-line arrow ---
                 if (showStraight)
@@ -931,7 +947,7 @@ namespace Radar
 
                 // --- A* smooth path from cache ---
                 if (showSmooth &&
-                    this.poiPathCache.TryGetValue(cacheKey, out var cachedPath) &&
+                    this.poiWork.Paths.TryGetValue(cacheKey, out var cachedPath) &&
                     cachedPath != null && cachedPath.Count > 1)
                 {
                     var prevScreen = playerScreen;
@@ -1928,7 +1944,7 @@ namespace Radar
                 this.Settings.PathRecomputeSegments, this.Settings.PathFullRecomputeIntervalMs,
                 (key, target, previous, segments, token) => ComputePath(
                     walkableData, bytesPerRow, pPos, target, doorOverrides, previous, segments, token,
-                    IsSuppliesPath(key) ? float.PositiveInfinity : Pathfinder.DefaultMaxDistance));
+                    IsSuppliesPath(key) ? float.PositiveInfinity : WalkablePathfinder.DefaultMaxDistance));
         }
 
         /// <summary>
@@ -1961,7 +1977,7 @@ namespace Radar
             {
                 // Reached targets are excluded from recompute, so they fall out of the cache
                 // on the next swap and the lookup below skips them — no explicit check needed.
-                if (!this.entityPathCache.TryGetValue(entityId, out var cachedPath) ||
+                if (!this.entityWork.Paths.TryGetValue(entityId, out var cachedPath) ||
                     cachedPath == null || cachedPath.Count <= 1)
                 {
                     continue;
@@ -2008,7 +2024,7 @@ namespace Radar
             {
                 // A chest can open while a path batch is still running.
                 if ((IsSuppliesPath(cacheKey) && this.trackedNodes.TryGetValue(cacheKey, out var node) && node.IsOpened) ||
-                    !this.tileIconPathCache.TryGetValue(cacheKey, out var cachedPath) ||
+                    !this.tileWork.Paths.TryGetValue(cacheKey, out var cachedPath) ||
                     cachedPath == null || cachedPath.Count <= 1)
                 {
                     continue;
@@ -2191,24 +2207,23 @@ namespace Radar
 
         /// <summary>
         /// Throttled background scan of the game's SleepingEntities map for tracked static objects
-        /// only (Abyss nodes, specific strongboxes and supplies chests).
+        /// and campaign POIs.
         /// Found nodes are merged into the per-map cache so they're revealed at the larger
         /// sleeping-entity radius and persist once seen.
         /// </summary>
         private void RebuildTrackedNodes()
         {
+            var now = Environment.TickCount64;
+            if (now < this.nextTrackedScanTime) return;
+
             this.Settings.AbyssIcons.TryGetValue("Abyss Crack", out var crackIcon);
             this.Settings.AbyssIcons.TryGetValue("Abyss Pit", out var pitIcon);
             var scanSupplies = this.Settings.SuppliesIcons.TryGetValue(RadarSettings.SuppliesChestKey, out var suppliesIcon) && suppliesIcon.Draw;
-            var anyEnabled = crackIcon?.Draw == true || pitIcon?.Draw == true || scanSupplies ||
+            var pois = this.entityPois;
+            var findPois = this.Settings.ShowImportantPOI && pois.HasMissing;
+            var anyEnabled = findPois || crackIcon?.Draw == true || pitIcon?.Draw == true || scanSupplies ||
                 this.Settings.StrongboxIcons.Values.Any(i => i.Draw);
             if (!anyEnabled)
-            {
-                return;
-            }
-
-            var now = Environment.TickCount64;
-            if (now < this.nextTrackedScanTime)
             {
                 return;
             }
@@ -2233,16 +2248,18 @@ namespace Radar
             {
                 using var profile = GameHelper.Ui.PerformanceProfiler.Profile("Radar", "SleepingEntitiesBatch");
                 scanner.ScanNext(
-                    p => ClassifyTrackedPath(p) is { } classification && enabled.Contains(classification.iconKey),
+                    p => (findPois && pois.MayMatch(p)) ||
+                        (ClassifyTrackedPath(p) is { } classification && enabled.Contains(classification.iconKey)),
                     entity =>
                     {
-                        if (!entity.TryGetComponent<Render>(out var r))
+                        if (findPois)
                         {
-                            return;
+                            pois.Observe(entity);
                         }
 
                         var classified = ClassifyTrackedPath(entity.Path);
-                        if (classified == null)
+                        if (classified == null || !enabled.Contains(classified.Value.iconKey) ||
+                            !entity.TryGetComponent<Render>(out var r))
                         {
                             return;
                         }
@@ -2348,7 +2365,7 @@ namespace Radar
         /// If segments > 0 and a previous path exists, only recomputes the first
         /// N segments and splices the tail of the old path.
         /// </summary>
-        private static List<Vector2>? ComputePath(
+        private static ComputedPath ComputePath(
             byte[] walkableData,
             int bytesPerRow,
             Vector2 playerPos,
@@ -2357,54 +2374,25 @@ namespace Radar
             List<Vector2>? previousPath,
             int segments,
             CancellationToken cancellationToken,
-            float maxDistance = Pathfinder.DefaultMaxDistance)
+            float maxDistance = WalkablePathfinder.DefaultMaxDistance)
         {
             using var profile = GameHelper.Ui.PerformanceProfiler.Profile("Radar", "ComputePath");
             cancellationToken.ThrowIfCancellationRequested();
-            // Full recompute if segments is 0, no previous path, or path is too short
-            if (segments <= 0 || previousPath == null || previousPath.Count < 2)
+            ComputedPath Search(Vector2 endpoint)
             {
-                var isClear = LineWalker.IsLineClear(walkableData, bytesPerRow, playerPos, targetPos, doorOverrides, cancellationToken);
-                if (isClear)
-                {
-                    return new List<Vector2> { playerPos, targetPos };
-                }
-
-                return Pathfinder.FindPath(walkableData, bytesPerRow, playerPos, targetPos, doorOverrides,
-                    maxDistance: maxDistance, cancellationToken: cancellationToken);
+                if (LineWalker.IsLineClear(walkableData, bytesPerRow, playerPos, endpoint, doorOverrides, cancellationToken))
+                    return new([playerPos, endpoint], "line-of-sight");
+                var search = WalkablePathfinder.Search(walkableData, bytesPerRow, playerPos, endpoint, doorOverrides,
+                    maxDistance: maxDistance, snapRadius: 75, cancellationToken: cancellationToken);
+                return new(search.Path, search.Path == null ? search.Status.ToString() : "full-search");
             }
 
-            // Preserve a tail even when smoothing reduced a long route to only a few corners.
+            if (segments <= 0 || previousPath == null || previousPath.Count < 2) return Search(targetPos);
             segments = Math.Min(segments, Math.Max(1, previousPath.Count - 2));
-            // Partial recompute: path from player to old path point N, then splice
-            var splicePoint = previousPath[segments];
-            var partialPath = LineWalker.IsLineClear(walkableData, bytesPerRow, playerPos, splicePoint, doorOverrides, cancellationToken)
-                ? new List<Vector2> { playerPos, splicePoint }
-                : Pathfinder.FindPath(walkableData, bytesPerRow, playerPos, splicePoint, doorOverrides,
-                    maxDistance: maxDistance, cancellationToken: cancellationToken);
-
-            if (partialPath == null || partialPath.Count == 0)
-            {
-                // Partial path failed — fall back to full recompute
-                var isClear = LineWalker.IsLineClear(walkableData, bytesPerRow, playerPos, targetPos, doorOverrides, cancellationToken);
-                if (isClear)
-                {
-                    return new List<Vector2> { playerPos, targetPos };
-                }
-
-                return Pathfinder.FindPath(walkableData, bytesPerRow, playerPos, targetPos, doorOverrides,
-                    maxDistance: maxDistance, cancellationToken: cancellationToken);
-            }
-
-            // Splice: partial path + tail of old path (skip the splice point to avoid duplicate)
-            var result = new List<Vector2>(partialPath.Count + previousPath.Count - segments);
-            result.AddRange(partialPath);
-            for (var i = segments + 1; i < previousPath.Count; i++)
-            {
-                result.Add(previousPath[i]);
-            }
-
-            return result;
+            var partial = Search(previousPath[segments]);
+            if (partial.Points == null) return Search(targetPos);
+            for (int i = segments + 1; i < previousPath.Count; i++) partial.Points.Add(previousPath[i]);
+            return new(partial.Points, "partial");
         }
 
         private IEnumerator<Wait> ClearCachesAndUpdateAreaInfo()
@@ -2439,22 +2427,9 @@ namespace Radar
             this.observedAreaInstanceAddress = instance.Address;
             this.observedAreaHash = instance.AreaHash;
             this.currentAreaName = Core.States.InGameStateObject.CurrentWorldInstance.AreaDetails.Id;
+            this.Settings.ImportantTgts.TryGetValue(this.currentAreaName, out var defaults);
+            this.entityPois = new(defaults);
             this.SwitchReachedPathsToCurrentArea();
-            this.GenerateMapTexture();
-            this.LogBossArenaTgtMatches();
-        }
-
-        private void LogBossArenaTgtMatches()
-        {
-            var currentAreaInstance = Core.States.InGameStateObject.CurrentAreaInstance;
-            Console.WriteLine($"BossArena: area={this.currentAreaName}, TgtTilesLocations count={currentAreaInstance.TgtTilesLocations.Count}, BossArenaTgts count={this.Settings.BossArenaTgts.Count}");
-            foreach (var bossTgt in this.Settings.BossArenaTgts)
-            {
-                if (currentAreaInstance.TgtTilesLocations.ContainsKey(bossTgt.Key))
-                {
-                    Console.WriteLine($"  BossArena MATCH: \"{bossTgt.Key}\"");
-                }
-            }
         }
 
         private IEnumerator<Wait> OnMove()
@@ -2522,98 +2497,86 @@ namespace Radar
             this.largeMapDiagonalLength = baseDiag * map.Size.Y / baseRes.Y;
         }
 
-        private void ReloadMapTexture()
-        {
-            this.RemoveMapTexture();
-            this.GenerateMapTexture();
-        }
-
         private void RemoveMapTexture()
         {
+            if (this.walkableMapTexture != IntPtr.Zero) Core.Overlay.RemoveImage("walkable_map");
             this.walkableMapTexture = IntPtr.Zero;
             this.walkableMapDimension = Vector2.Zero;
-            Core.Overlay.RemoveImage("walkable_map");
+            this.raster = default;
+            this.textureStatus = "idle";
+            this.rejectedBudget = -1;
         }
 
+        // Lazy: only the visible large map consumes this texture. Retry missing terrain
+        // when it arrives, but never repeatedly allocate for a rejected upload.
         private void GenerateMapTexture()
         {
-            if (Core.States.GameCurrentState is not (GameStateTypes.InGameState or GameStateTypes.EscapeState))
-            {
-                return;
-            }
-
+            if (!this.Settings.DrawWalkableMap) return;
+            var overlay = Core.Overlay;
+            var budget = overlay.AvailableImageTextureBytes;
+            if (budget <= this.rejectedBudget) return;
             var instance = Core.States.InGameStateObject.CurrentAreaInstance;
-            var gridHeightData = instance.GridHeightData;
-            var mapWalkableData = instance.GridWalkableData;
-            var bytesPerRow = instance.TerrainMetadata.BytesPerRow;
-            var worldToGridHeightMultiplier = instance.WorldToGridConvertor * 2f;
-            if (bytesPerRow <= 0 || mapWalkableData == null || mapWalkableData.Length == 0 ||
-                gridHeightData == null || gridHeightData.Length == 0)
+            var heights = instance.GridHeightData;
+            var data = instance.GridWalkableData;
+            var stride = instance.TerrainMetadata.BytesPerRow;
+            if (stride <= 0 || stride > int.MaxValue / 2 || data.Length < stride || heights.Length == 0)
             {
-                // Diagnostic: log terrain metadata for areas with missing data (e.g. Sekhemas)
-                var meta = instance.TerrainMetadata;
-                Console.WriteLine(
-                    $"[Radar] No terrain data for area {instance.AreaHash}. " +
-                    $"TotalTiles=({meta.TotalTiles.X},{meta.TotalTiles.Y}) " +
-                    $"BytesPerRow={meta.BytesPerRow} " +
-                    $"WalkableLen={mapWalkableData?.Length ?? -1} " +
-                    $"HeightLen={gridHeightData?.Length ?? -1} " +
-                    $"TileHeightMul={meta.TileHeightMultiplier}");
+                this.textureStatus = "waiting-for-terrain";
                 return;
             }
 
-            var mapEdgeDetector = new MapEdgeDetector(mapWalkableData, bytesPerRow);
-            var imageWidth = bytesPerRow * 2;
-            var imageHeight = mapEdgeDetector.TotalRows;
-
-            // Guard against enormous images (e.g. procedurally generated areas)
-            if (imageWidth <= 0 || imageHeight <= 0 ||
-                (long)imageWidth * imageHeight > 200_000_000)
+            var width = stride * 2;
+            var height = data.Length / stride;
+            this.rejectedBudget = budget;
+            if ((long)width * height > 200_000_000)
             {
+                this.textureStatus = "grid-too-large";
                 return;
             }
 
-            using var image = new SKBitmap(imageWidth, imageHeight, SKColorType.Rgba8888, SKAlphaType.Unpremul);
+            var size = MapRaster.Fit(width, height, overlay.MaxImageTextureWidth, overlay.MaxImageTextureHeight, budget);
+            if (size == default)
+            {
+                this.textureStatus = "texture-budget";
+                return;
+            }
+
+            using var image = new SKBitmap();
+            if (!image.TryAllocPixels(new SKImageInfo(size.Width, size.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul)))
+            {
+                this.textureStatus = "allocation-failed";
+                return;
+            }
             image.Erase(SKColors.Transparent);
-            var color = ImGui.ColorConvertFloat4ToU32(this.Settings.WalkableMapColor);
-            Parallel.For(0, gridHeightData.Length, y =>
+            var detector = new MapEdgeDetector(data, stride);
+            var multiplier = instance.WorldToGridConvertor * 2f;
+            Parallel.For(0, Math.Min(heights.Length, height), y =>
             {
+                var row = heights[y];
                 var pixels = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(image.GetPixelSpan());
-                for (var x = 1; x < gridHeightData[y].Length - 1; x++)
+                int limit = Math.Min(width, row.Length) - 1;
+                for (int x = 1; x < limit; x++)
                 {
-                    if (!mapEdgeDetector.IsBorder(x, y))
-                    {
-                        continue;
-                    }
-
-                    var height = (int)(gridHeightData[y][x] / worldToGridHeightMultiplier);
-                    var imageX = x - height;
-                    var imageY = y - height;
-
-                    if (mapEdgeDetector.IsInsideMapBoundary(imageX, imageY))
-                    {
-                        pixels[(imageY * imageWidth) + imageX] = color;
-                    }
+                    if (!detector.IsBorder(x, y)) continue;
+                    int elevation = (int)(row[x] / multiplier);
+                    int px = x - elevation, py = y - elevation;
+                    if (detector.IsInsideMapBoundary(px, py))
+                        pixels[size.Offset(px, py, width, height)] = uint.MaxValue;
                 }
             });
-#if DEBUG
-            using (var file = File.Create(Path.Combine(this.DllDirectory,
-                       $"current_map_{Core.States.InGameStateObject.CurrentAreaInstance.AreaHash}.jpeg")))
+
+            try
             {
-                image.Encode(file, SKEncodedImageFormat.Jpeg, 90);
+                overlay.AddOrGetImagePointer("walkable_map", image, false, out this.walkableMapTexture);
             }
-#endif
-            this.walkableMapDimension = new Vector2(imageWidth, imageHeight);
-            var longestSide = Math.Max(imageWidth, imageHeight);
-            using var resized = longestSide > 8192
-                ? image.Resize(
-                    new SKSizeI(Math.Max(1, (int)(imageWidth * 8192L / longestSide)),
-                                Math.Max(1, (int)(imageHeight * 8192L / longestSide))),
-                    new SKSamplingOptions(SKFilterMode.Linear))
-                    ?? throw new InvalidOperationException("Failed to resize the walkable map.")
-                : null;
-            Core.Overlay.AddOrGetImagePointer("walkable_map", resized ?? image, false, out var t);
-            this.walkableMapTexture = t;
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentOutOfRangeException or OutOfMemoryException)
+            {
+                this.textureStatus = "upload-rejected";
+                return;
+            }
+            this.raster = size;
+            this.walkableMapDimension = new Vector2(width, height);
+            this.textureStatus = size.Width == width && size.Height == height ? "ready" : "scaled";
         }
 
         private IconPicker RarityToIconMapping(
@@ -2773,7 +2736,7 @@ namespace Radar
             var now = Environment.TickCount64;
             if (now < this.nextDoorScan) return this.cachedDoors;
             this.nextDoorScan = now + 250;
-            var updated = LineWalker.BuildDoorOverrideMap(Core.States.InGameStateObject.CurrentAreaInstance);
+            var updated = LineWalker.BuildDoorOverrideMap(Core.States.InGameStateObject.CurrentAreaInstance, excludeSupplies: true);
             if ((updated == null) != (this.cachedDoors == null) ||
                 (updated != null && !updated.SetEquals(this.cachedDoors!)))
             {
@@ -2788,12 +2751,10 @@ namespace Radar
             this.delveChestCache.Clear();
             this.textHalfSizeCache.Clear();
             this.poiIndexHalfSizeCache.Clear();
+            this.poiSnapshot.Clear();
             this.poiWork.Reset();
             this.entityWork.Reset();
             this.tileWork.Reset();
-            this.poiPathCache = this.poiWork.Paths;
-            this.entityPathCache = this.entityWork.Paths;
-            this.tileIconPathCache = this.tileWork.Paths;
             this.cachedDoors = null;
             this.nextDoorScan = 0;
             this.doorRevision++;
@@ -2812,6 +2773,7 @@ namespace Radar
             this.tileIconPathSnapshot.Clear();
             this.RemoveMapTexture();
             this.currentAreaName = string.Empty;
+            this.entityPois = new(null);
             this.observedAreaInstanceAddress = IntPtr.Zero;
             this.observedAreaHash = string.Empty;
         }

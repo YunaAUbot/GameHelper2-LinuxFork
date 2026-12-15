@@ -46,11 +46,16 @@ namespace GameHelper.RemoteObjects.UiElement
         /// <param name="address">address to the Ui Element of the game.</param>
         /// <param name="parents">parents cache to use for this Ui Element.</param>
         internal UiElementBase(IntPtr address, UiElementParents parents)
+            : this(address, parents, initialize: true)
+        {
+        }
+
+        internal UiElementBase(IntPtr address, UiElementParents parents, bool initialize)
             : base(address, true, true)
         {
             this.CleanUpData();
             this.parents = parents;
-            if (address != IntPtr.Zero )
+            if (initialize && address != IntPtr.Zero)
             {
                 this.UpdateData(true);
             }
@@ -60,6 +65,22 @@ namespace GameHelper.RemoteObjects.UiElement
         ///     Gets the scale factor of the UiElement (ratio of the current UiElement's height to the base UiElement's height).
         /// </summary>
         public float Scale => this.positionModifier.X;
+
+        internal void InitializeCachedParent(UiElementBaseOffset data) => this.UpdateData(data, true);
+
+        internal bool RefreshCachedParent(IntPtr expected)
+        {
+            lock (this.updateExecutionLock)
+            {
+                if (this.Address != expected ||
+                    !Core.Process.Handle.TryReadMemory<UiElementBaseOffset>(expected, out var data) ||
+                    (data.Self != IntPtr.Zero && data.Self != expected))
+                    return false;
+
+                this.UpdateData(data, false);
+                return true;
+            }
+        }
 
         /// <summary>Reads the current text of a game label, returning an empty string if unavailable.</summary>
         public static string ReadLabelText(IntPtr labelAddress)

@@ -18,15 +18,29 @@ namespace Atlas2
 
     public sealed partial class Atlas2
     {
-        private sealed class HideoutEntry(int index, Grid grid, AtlasPlayerHideout data)
+        private sealed class HideoutEntry(int index, Grid grid, AtlasPlayerHideout data, AtlasRouteCache routes)
         {
             public int Index { get; } = index;
             public Grid Grid { get; } = grid;
             public string Owner { get; } = data.Owner;
             public string Reward { get; } = string.IsNullOrWhiteSpace(data.RewardName) ? "?" : data.RewardName;
-            public List<Grid> Path { get; set; }
-            public int Hops => Path == null ? int.MaxValue : Path.Count - 1;
-            public string Distance => Path == null ? "—" : Hops.ToString(CultureInfo.InvariantCulture);
+            private int? hops;
+
+            public int Hops
+            {
+                get
+                {
+                    if (!hops.HasValue)
+                    {
+                        int distance = routes.DistanceTo(Grid);
+                        hops = distance < 0 ? int.MaxValue : distance;
+                    }
+
+                    return hops.Value;
+                }
+            }
+
+            public string Distance => Hops == int.MaxValue ? "—" : Hops.ToString(CultureInfo.InvariantCulture);
         }
 
         private readonly List<HideoutEntry> hideouts = new();
@@ -37,9 +51,11 @@ namespace Atlas2
         private void DrawHideoutRoute(ImDrawListPtr draw, Dictionary<Grid, Vector2> centers,
             RectangleF bounds, float scale, Vector2 player)
         {
-            var path = hideouts.FirstOrDefault(h => h.Grid.Equals(selectedHideout.Value))?.Path;
-            if (path == null)
-                return;
+            var target = selectedHideout.Value;
+            if (!hideouts.Exists(h => h.Grid.Equals(target))) return;
+            var path = routes.PathTo(target);
+            if (path == null) return;
+            routesDrawn++;
 
             var gold = ImGuiHelper.Color(new Vector4(1f, 0.8f, 0.2f, 1f));
             DrawNodePath(draw, path, centers, gold, MathF.Max(1.5f, scale * Settings.PathLineThickness * 2f), bounds);

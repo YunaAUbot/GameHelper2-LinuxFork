@@ -1,4 +1,4 @@
-namespace Radar
+namespace GameHelper.Navigation
 {
     using System;
     using System.Collections.Generic;
@@ -31,21 +31,9 @@ namespace Radar
                 return false;
             }
 
-            if (doorOverrides != null && doorOverrides.Contains((x, y)))
-            {
-                return true;
-            }
-
             var byteIndex = (y * bytesPerRow) + (x / 2);
-
-            if ((uint)byteIndex >= (uint)walkableData.Length)
-            {
-                return false;
-            }
-
-            var shift = ((x & 1) == 0) ? 0 : 4;
-            var value = (walkableData[byteIndex] >> shift) & 0xF;
-            return value != 0;
+            var value = (walkableData[byteIndex] >> ((x & 1) * 4)) & 0xF;
+            return value != 0 || (doorOverrides != null && doorOverrides.Contains((x, y)));
         }
 
         /// <summary>

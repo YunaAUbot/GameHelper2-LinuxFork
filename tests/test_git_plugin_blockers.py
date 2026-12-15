@@ -78,6 +78,32 @@ class Blockers(unittest.TestCase):
             shutil.copytree(self.app / 'Plugins/CampaignHelper', dest / 'CampaignHelper', dirs_exist_ok=True)
             (dest / 'campaign-proof.json').write_text(json.dumps({'source': str(SOURCE), 'commit': record['version'], 'host': str(HOST), 'host_sha256': hashlib.sha256((HOST / 'GameHelper.dll').read_bytes()).hexdigest(), 'references': sorted(worker.references), 'excluded_framework_count': len(framework), 'status': record['status']}, indent=2))
 
+    def test_installed_host_contract_and_private_pcore_rejection(self):
+        host = self.root / 'host'
+        host.mkdir()
+        (host / 'GameHelper.csproj').write_text(
+            '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework>'
+            '<Version>2.1.0</Version></PropertyGroup></Project>')
+        (host / 'Core.cs').write_text('namespace GameHelper.Plugin; public class PCore<T> {}')
+        subprocess.run([DOTNET, 'build', str(host), '-c', 'Release', '-o', str(self.app)],
+                       check=True, capture_output=True)
+        repo = self.fixture()
+        worker = w.Worker(self.app, allow_local=True)
+        with self.assertRaises(w.InstallError):
+            worker.install(str(repo), True)
+        target = self.app / 'Plugins/Fixture'
+        self.assertFalse(target.exists())
+        project = repo / 'Fixture.csproj'
+        project.write_text(project.read_text().replace('</Project>',
+                           '<ItemGroup><ProjectReference Include="../GameHelper/GameHelper.csproj" /></ItemGroup></Project>'))
+        (repo / 'Plugin.cs').write_text('public sealed class Fixture : GameHelper.Plugin.PCore<int> {}')
+        self.commit(repo)
+        worker.install(str(repo), True)
+        manifest = json.loads((target / w.MANIFEST).read_text())
+        self.assertEqual('2.1.0.0', manifest['assembly']['references']['GameHelper'])
+        self.assertEqual(w.sha256(self.app / 'GameHelper.dll'), manifest['hostSha256'])
+        self.assertNotIn('GameHelper.dll', manifest['files'])
+
     def test_nuget_dependency_is_staged_and_invocable(self):
         worker = w.Worker(self.app, allow_local=True)
         record = worker.install(str(self.fixture(nuget=True)), True)

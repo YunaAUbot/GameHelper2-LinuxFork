@@ -16,7 +16,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if ! command -v Xvfb >/dev/null 2>&1 || ! ldconfig -p | grep -q 'libXtst\.so\.6'; then
+if ! command -v Xvfb >/dev/null 2>&1 || ! grep -Fq 'libXtst.so.6' <<< "$(ldconfig -p)"; then
     printf 'SKIP: Xvfb and libXtst.so.6 are required for keyboard smoke\n'
     exit 0
 fi
@@ -37,13 +37,12 @@ read -r -a cflags <<< "$(pkg-config --cflags x11 xext xrender gl)"
 read -r -a libs <<< "$(pkg-config --libs x11 xext xrender gl)"
 cc -Wall -Wextra -Werror -O2 "$HELPER" "${cflags[@]}" "${libs[@]}" -lm -o "$HELPER_BINARY"
 cc -Wall -Wextra -Werror -O2 "$INJECTOR_SOURCE" -lX11 -Wl,-l:libXtst.so.6 -o "$INJECTOR_BINARY"
-printf '%s 0 0 0 800 600\n' "$(date +%s%3N)" > "$HEARTBEAT"
-
 # shellcheck disable=SC2016
 xvfb-run -a -s '-screen 0 1280x720x24 +extension GLX +extension XTEST +render -noreset' bash -c '
   set -euo pipefail
   helper=$1 injector=$2 heartbeat=$3 port=$4 token=$5
-  "$helper" 0 0 800 600 30 "$heartbeat" "$port" "$token" \
+  printf "%s 0 0 0 800 600\n" "$(date +%s%3N)" > "$heartbeat"
+  "$helper" 0 0 800 600 30 "$heartbeat" "$port" "$token" 0 \
     >/tmp/gamehelper2-gpu-keyboard.stdout 2>/tmp/gamehelper2-gpu-keyboard.stderr &
   pid=$!
   trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" EXIT

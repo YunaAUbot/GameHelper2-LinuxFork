@@ -6,40 +6,61 @@ namespace PlayerBuffBar
 {
     using System;
     using System.Collections.Generic;
-    using System.Linq;
     using System.Text.RegularExpressions;
     using GameHelper;
     using GameHelper.RemoteObjects.Components;
+    using GameOffsets.Objects.States.InGameState;
 
     public sealed partial class PlayerBuffBarCore
     {
         private readonly List<BuffDisplayEntry> totemEntries = new();
+        private readonly HashSet<uint> deployedIds = new();
+        private readonly Dictionary<string, int> totemGroups = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> totemNames = new(StringComparer.Ordinal);
+        private readonly HashSet<string> requestedTotemIcons = new(StringComparer.OrdinalIgnoreCase);
+        private string? totemArea;
 
-        private void UpdateTotemEntries()
+        private void UpdateTotemEntries(Actor actor)
         {
-            this.totemEntries.Clear();
-            if (!this.Settings.BuffBars.Any(bar => bar.Enabled && bar.ShowTotems)) return;
-
             var area = Core.States.InGameStateObject.CurrentAreaInstance;
-            if (!area.Player.TryGetComponent<Actor>(out var actor, true)) return;
-            var ownedIds = actor.DeployedEntityRecords.Select(record => (uint)record.EntityId).ToHashSet();
-            var groups = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            foreach (var entity in area.AwakeEntities.Values)
+            var deployed = actor.DeployedEntityRecords;
+            if (deployed.Count == 0) return;
+
+            if (this.totemArea != area.AreaHash)
             {
-                if (!entity.IsValid || !ownedIds.Contains(entity.Id) ||
+                this.totemArea = area.AreaHash;
+                this.totemNames.Clear();
+            }
+
+            this.deployedIds.Clear();
+            this.totemGroups.Clear();
+            for (var i = 0; i < deployed.Count; i++)
+            {
+                var entityId = (uint)deployed[i].EntityId;
+                if (!this.deployedIds.Add(entityId) ||
+                    !area.AwakeEntities.TryGetValue(new EntityNodeKey { id = entityId }, out var entity) ||
+                    !entity.IsValid || entity.Id != entityId ||
                     !entity.Path.StartsWith("Metadata/Monsters/Totems/", StringComparison.OrdinalIgnoreCase) ||
-                    !entity.TryGetComponent<Life>(out var life, true) || !life.IsAlive)
+                    !entity.TryGetComponent<Life>(out var life) || !life.IsAlive)
                 {
                     continue;
                 }
 
-                // @ suffixes identify variants/instances, not a separate totem skill.
-                var name = entity.Path.Split('/').Last().Split('@')[0];
-                var id = Regex.Replace(name, "([a-z0-9])([A-Z])", "$1_$2").ToLowerInvariant();
-                groups[id] = groups.GetValueOrDefault(id) + 1;
+                var path = entity.Path;
+                if (!this.totemNames.TryGetValue(path, out var id))
+                {
+                    // @ suffixes identify variants/instances, not a separate totem skill.
+                    var start = path.LastIndexOf('/') + 1;
+                    var suffix = path.IndexOf('@', start);
+                    var name = suffix < 0 ? path[start..] : path[start..suffix];
+                    id = Regex.Replace(name, "([a-z0-9])([A-Z])", "$1_$2").ToLowerInvariant();
+                    this.totemNames.Add(path, id);
+                }
+
+                this.totemGroups[id] = this.totemGroups.GetValueOrDefault(id) + 1;
             }
 
-            foreach (var (id, count) in groups.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase))
+            foreach (var (id, count) in this.totemGroups)
             {
                 this.totemEntries.Add(new BuffDisplayEntry
                 {
@@ -47,14 +68,16 @@ namespace PlayerBuffBar
                     IsActive = true,
                     IsTotem = true,
                     Stacks = count,
-                    Display = $"{PrettyName(id)} x{count}",
+                    Display = this.Settings.DisplayMode == BuffBarDisplayMode.Icons ? string.Empty : $"{PrettyName(id)} x{count}",
                 });
+
+                if (this.Settings.AutoDownloadWikiIcons && this.requestedTotemIcons.Add(id))
+                {
+                    this.iconLoader.RequestDownloads([id]);
+                }
             }
 
-            if (this.Settings.AutoDownloadWikiIcons)
-            {
-                this.iconLoader.RequestDownloads(groups.Keys);
-            }
+            this.totemEntries.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.WatchId, b.WatchId));
         }
     }
 }

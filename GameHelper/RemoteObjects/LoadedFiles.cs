@@ -7,6 +7,7 @@ namespace GameHelper.RemoteObjects
     using System;
     using System.Collections.Concurrent;
     using System.Collections.Generic;
+    using System.Diagnostics;
     using System.IO;
     using System.Linq;
     using System.Numerics;
@@ -14,6 +15,7 @@ namespace GameHelper.RemoteObjects
     using Coroutine;
     using CoroutineEvents;
     using GameOffsets.Objects;
+    using GameOffsets.Natives;
     using ImGuiNET;
     using Utils;
 
@@ -23,6 +25,54 @@ namespace GameHelper.RemoteObjects
     public class LoadedFiles : RemoteObjectBase
     {
         private bool areaAlreadyDone;
+        private int subscribers;
+        private int failedReads;
+        private int areaGeneration;
+        private bool visualizationRequested;
+        private const int BucketBytesLimit = 50_000_000;
+        private const int BatchSize = 256;
+        private const int SliceBudgetMilliseconds = 2;
+        private bool pending = true;
+        /// <summary>Whether the current cached scan finished, including a partial result.</summary>
+        public bool Ready { get; private set; }
+
+        /// <summary>Count of failed reads and invalid batches in the cached scan.</summary>
+        public int FailedReads => this.failedReads;
+
+        /// <summary>Area hash of the cached scan, which may be retained when visiting a town or hideout.</summary>
+        public string ScannedArea => this.areaHashCache;
+
+        /// <summary>Publication time of the cached scan, or null until one completes.</summary>
+        public DateTimeOffset? ScannedAtUtc { get; private set; }
+
+        public IDisposable Subscribe()
+        {
+            // Registration and scan publication both run on the host frame thread.
+            this.subscribers++;
+            this.pending = true;
+            return new Subscription(this);
+        }
+
+        private sealed class Subscription(LoadedFiles owner) : IDisposable
+        {
+            private bool disposed;
+            public void Dispose()
+            {
+                if (this.disposed) return;
+                this.disposed = true;
+                owner.subscribers--;
+            }
+        }
+
+        private IEnumerator<Wait> InvalidateArea()
+        {
+            while (true)
+            {
+                yield return new Wait(RemoteEvents.AreaChanged);
+                this.areaGeneration++;
+                this.pending = true;
+            }
+        }
         private string areaHashCache = string.Empty;
         private string filename = string.Empty;
         private string searchText = string.Empty;
@@ -37,6 +87,8 @@ namespace GameHelper.RemoteObjects
         {
             Core.CoroutinesRegistrar.Add(CoroutineHandler.Start(
                 this.OnAreaChange(), "[LoadedFiles] Gather Preload Data", int.MaxValue - 1));
+            Core.CoroutinesRegistrar.Add(CoroutineHandler.Start(
+                this.InvalidateArea(), "[LoadedFiles] Track area changes", int.MaxValue - 1));
         }
 
         /// <summary>
@@ -52,6 +104,8 @@ namespace GameHelper.RemoteObjects
         internal override void ToImGui()
         {
             base.ToImGui();
+            this.visualizationRequested = true;
+            ImGui.Text(this.Ready ? $"Failed preload reads: {this.failedReads}" : "Preload scan pending.");
             ImGui.Text($"Total Loaded Files in current area: {this.PathNames.Count}");
             ImGui.TextWrapped("NOTE: The Overlay caches the preloads when you enter a new map. " +
                               "This cache is only cleared & updated when you enter a new Map. Going to town or " +
@@ -63,7 +117,7 @@ namespace GameHelper.RemoteObjects
             ImGui.SameLine();
             ImGui.InputText("##filename", ref this.filename, 100);
             ImGui.SameLine();
-            if (!this.areaAlreadyDone)
+            if (this.Ready && !this.areaAlreadyDone)
             {
                 if (ImGui.Button("Save"))
                 {
@@ -125,6 +179,11 @@ namespace GameHelper.RemoteObjects
         protected override void CleanUpData()
         {
             this.PathNames.Clear();
+            this.Ready = false;
+            this.ScannedAtUtc = null;
+            this.failedReads = 0;
+            this.areaGeneration++;
+            this.pending = true;
             this.areaHashCache = string.Empty;
             this.areaAlreadyDone = false;
             this.filename = string.Empty;
@@ -140,28 +199,67 @@ namespace GameHelper.RemoteObjects
         {
             var totalFiles = LoadedFilesRootObject.TotalCount;
             var reader = Core.Process.Handle;
-            return reader.ReadMemoryArray<LoadedFilesRootObject>(
-                reader.ReadMemory<IntPtr>(this.Address), totalFiles);
+            return reader.TryReadMemory<IntPtr>(this.Address, out var root)
+                ? reader.ReadMemoryArray<LoadedFilesRootObject>(root, totalFiles)
+                : Array.Empty<LoadedFilesRootObject>();
         }
 
-        private void ScanForFilesParallel(SafeMemoryHandle reader, LoadedFilesRootObject filesRootObj)
+        private static bool TryGetCount(StdBucket bucket, int elementSize, out int count)
         {
-            var filesPtr = reader.ReadStdBucket<FilesPointerStructure>(filesRootObj.LoadedFiles);
-            Parallel.ForEach(filesPtr, fileNode =>
+            count = 0;
+            var vector = bucket.Data;
+            if (vector.First == vector.Last) return true;
+            if (bucket.Capacity <= 0 ||
+                !SafeMemoryHandle.IsValidAddress(vector.First) ||
+                !SafeMemoryHandle.IsValidAddress(vector.Last) ||
+                vector.End.ToInt64() < vector.Last.ToInt64())
+                return false;
+
+            var size = vector.Last.ToInt64() - vector.First.ToInt64();
+            if (size <= 0 || size > BucketBytesLimit || size % elementSize != 0) return false;
+            count = (int)size / elementSize;
+            return true;
+        }
+
+        private void ScanBatch(SafeMemoryHandle reader, IntPtr start, int count, int areaChange, ParallelOptions parallel)
+        {
+            var pointers = reader.ReadMemoryArray<FilesPointerStructure>(start, count);
+            if (pointers.Length != count)
             {
-                this.AddFileIfLoadedInCurrentArea(reader, fileNode.FilesPointer);
-            });
+                this.failedReads++;
+                return;
+            }
+
+            if (pointers.Length < 32)
+            {
+                foreach (var pointer in pointers)
+                    this.AddFileIfLoadedInCurrentArea(reader, pointer.FilesPointer, areaChange);
+            }
+            else
+            {
+                Parallel.ForEach(pointers, parallel, pointer =>
+                    this.AddFileIfLoadedInCurrentArea(reader, pointer.FilesPointer, areaChange));
+            }
         }
 
-        private void AddFileIfLoadedInCurrentArea(SafeMemoryHandle reader, IntPtr address)
+        private void AddFileIfLoadedInCurrentArea(SafeMemoryHandle reader, IntPtr address, int areaChange)
         {
-            var information = reader.ReadMemory<FileInfoValueStruct>(address);
+            if (address == IntPtr.Zero) return;
+            if (!reader.TryReadMemory<FileInfoValueStruct>(address, out var information))
+            {
+                System.Threading.Interlocked.Increment(ref this.failedReads);
+                return;
+            }
             if (information.AreaChangeCount > FileInfoValueStruct.IGNORE_FIRST_X_AREAS &&
-                information.AreaChangeCount == Core.AreaChangeCounter.Value)
+                information.AreaChangeCount == areaChange)
             {
-                var name = reader.ReadStdWString(information.Name).Split('@')[0];
-                this.PathNames.AddOrUpdate(name, information.AreaChangeCount,
-                    (key, oldValue) => { return Math.Max(oldValue, information.AreaChangeCount); });
+                var name = reader.ReadStdWString(information.Name);
+                var suffix = name.IndexOf('@');
+                if (suffix >= 0) name = name[..suffix];
+                if (name.Length != 0)
+                    this.PathNames.TryAdd(name, areaChange);
+                else
+                    System.Threading.Interlocked.Increment(ref this.failedReads);
             }
         }
 
@@ -169,12 +267,16 @@ namespace GameHelper.RemoteObjects
         {
             while (true)
             {
-                yield return new Wait(RemoteEvents.AreaChanged);
-                if (this.Address == IntPtr.Zero)
+                yield return new Wait(GameHelperEvents.PostPerFrameDataUpdate);
+                var inspect = this.visualizationRequested;
+                this.visualizationRequested = false;
+                if (!this.pending || this.Address == IntPtr.Zero ||
+                    (this.subscribers == 0 && (!inspect || !Core.GHSettings.ShowDataVisualization)))
                 {
                     continue;
                 }
 
+                this.pending = false;
                 LoadedFilesRootObject[] filesRootObjs;
                 SafeMemoryHandle reader;
                 try
@@ -183,12 +285,14 @@ namespace GameHelper.RemoteObjects
                     var iH = Core.States.InGameStateObject.CurrentWorldInstance.AreaDetails.IsHideout;
                     var iT = Core.States.InGameStateObject.CurrentWorldInstance.AreaDetails.IsTown;
                     var name = Core.States.AreaLoading.CurrentAreaName;
-                    if ((iH && Core.GHSettings.SkipPreloadedFilesInHideout) || iT || areaHash == this.areaHashCache)
+                    if ((iH && Core.GHSettings.SkipPreloadedFilesInHideout) || iT ||
+                        (this.Ready && areaHash == this.areaHashCache))
                     {
                         continue;
                     }
 
                     this.CleanUpData();
+                    this.pending = false;
                     this.filename = $"{name}_{areaHash}.txt";
                     this.areaAlreadyDone = false;
                     this.areaHashCache = areaHash;
@@ -202,20 +306,39 @@ namespace GameHelper.RemoteObjects
                     continue;
                 }
 
-                for (var i = 0; i < filesRootObjs.Length; i++)
+                var generation = this.areaGeneration;
+                var areaChange = Core.AreaChangeCounter.Value;
+                var parallel = new ParallelOptions { MaxDegreeOfParallelism = Core.GHSettings.EntityReaderMaxDegreeOfParallelism };
+                var elementSize = System.Runtime.InteropServices.Marshal.SizeOf<FilesPointerStructure>();
+                if (filesRootObjs.Length != LoadedFilesRootObject.TotalCount)
+                    this.failedReads++;
+                var sliceStarted = Stopwatch.GetTimestamp();
+                foreach (var root in filesRootObjs)
                 {
-                    try
+                    var bucket = root.LoadedFiles;
+                    if (!TryGetCount(bucket, elementSize, out var count))
                     {
-                        this.ScanForFilesParallel(reader, filesRootObjs[i]);
+                        this.failedReads++;
+                        continue;
                     }
-                    catch (Exception ex)
+                    for (var i = 0; i < count; i += BatchSize)
                     {
-                        Console.WriteLine($"[LoadedFiles.OnAreaChange.scan] {ex}");
+                        this.ScanBatch(reader, bucket.Data.First + i * elementSize,
+                            Math.Min(BatchSize, count - i), areaChange, parallel);
+                        if (Stopwatch.GetElapsedTime(sliceStarted).TotalMilliseconds < SliceBudgetMilliseconds)
+                            continue;
+                        yield return new Wait(0d);
+                        if (generation != this.areaGeneration) break;
+                        sliceStarted = Stopwatch.GetTimestamp();
                     }
-
-                    yield return new Wait(0d);
+                    if (generation != this.areaGeneration) break;
                 }
 
+                if (generation != this.areaGeneration) continue;
+                this.Ready = true;
+                this.ScannedAtUtc = DateTimeOffset.UtcNow;
+                if (this.failedReads > 0)
+                    Console.WriteLine($"[LoadedFiles] Partial scan of {this.areaHashCache}: {this.failedReads} failed reads.");
                 try
                 {
                     CoroutineHandler.RaiseEvent(HybridEvents.PreloadsUpdated);

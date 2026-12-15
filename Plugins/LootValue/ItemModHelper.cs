@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Reflection;
 using GameHelper.RemoteObjects.Components;
 using GameHelper.RemoteObjects.States.InGameStateObjects;
 
@@ -27,22 +26,6 @@ internal static class ItemModHelper
 			AddModGroup(list, component2.Mods);
 		}
 		return list;
-	}
-
-	public static Item? ReadFreshItem(nint itemAddress)
-	{
-		if (itemAddress == IntPtr.Zero)
-		{
-			return null;
-		}
-		try
-		{
-			return Activator.CreateInstance(typeof(Item), BindingFlags.Instance | BindingFlags.NonPublic, null, new object[1] { itemAddress }, null) as Item;
-		}
-		catch
-		{
-			return null;
-		}
 	}
 
 	private static void AddModGroup(List<string> lines, List<(string name, (float value0, float value1) values)> mods)

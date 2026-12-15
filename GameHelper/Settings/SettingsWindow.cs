@@ -347,7 +347,13 @@ namespace GameHelper.Settings
 
                 ImGui.TableNextColumn();
                 ImGui.AlignTextToFramePadding();
-                if (container.Metadata.Enable)
+                if (container.FailedPhase is not null)
+                {
+                    ImGui.Text(L.T("settings.plugin.status.error", "Error"));
+                    if (ImGui.IsItemHovered() && container.LastFailure is { } failure)
+                        ImGui.SetTooltip(failure);
+                }
+                else if (container.Metadata.Enable)
                 {
                     ImGui.PushStyleColor(ImGuiCol.Text, ImGuiTheme.Success);
                     ImGui.Text(L.T("settings.plugin.status.active", "Active"));
@@ -389,7 +395,6 @@ namespace GameHelper.Settings
         private static void SetPluginEnabled(PluginContainer container, bool enabled)
         {
             PManager.SetPluginEnabled(container, enabled);
-            CoroutineHandler.RaiseEvent(GameHelperEvents.TimeToSaveAllSettings);
         }
 
         private static void ReloadAllPlugins()
@@ -888,18 +893,24 @@ namespace GameHelper.Settings
                     Core.GHSettings.Vsync = Core.Overlay.VSync;
                 }
 
-                ImGui.BeginDisabled(Core.Overlay.VSync);
+                var native = Core.Overlay.UsesNativeRenderer;
+                ImGui.BeginDisabled(Core.Overlay.VSync && !native);
                 if (ImGui.InputInt(L.Label("settings.misc.fps_limiter", "FPS Limiter (0 to disable)", "FPSLimiter"), ref Core.GHSettings.FPSLimit))
                 {
+                    if (native) Core.GHSettings.FPSLimit = Math.Clamp(Core.GHSettings.FPSLimit, 0, 240);
                     Core.Overlay.FPSLimit = Core.GHSettings.FPSLimit;
                 }
 
                 ImGui.EndDisabled();
 
-                ImGuiHelper.ToolTip(
-                    L.T(
-                        "settings.misc.fps_limiter.tooltip",
-                        "WARNING: There is no rate limiter in GameHelper, once V-Sync is off,\nit's your responsibility to use external rate limiter e.g. NVIDIA Control Panel\n-> Manage 3D Settings -> Set Max Framerate to what your monitor support."));
+                if (native)
+                {
+                    ImGuiHelper.ToolTip(L.T("settings.misc.native_fps.tooltip", "Limits overlay presentation, not updates. 0 removes the presentation cap."));
+                    if (ImGui.SliderInt(L.Label("settings.misc.background_fps", "Background overlay FPS", "BackgroundOverlayFps"), ref Core.GHSettings.BackgroundFPSLimit, 0, 240))
+                        Core.Overlay.BackgroundFPSLimit = Core.GHSettings.BackgroundFPSLimit;
+                    if (ImGui.SliderInt(L.Label("settings.misc.minimized_fps", "Minimized overlay FPS", "MinimizedOverlayFps"), ref Core.GHSettings.MinimizedFPSLimit, 0, 240))
+                        Core.Overlay.MinimizedFPSLimit = Core.GHSettings.MinimizedFPSLimit;
+                }
                 ImGui.Checkbox(L.Label("settings.misc.process_all_renderable", "Process all renderable entities", "ProcessAllRenderableEntities"), ref Core.GHSettings.ProcessAllRenderableEntities);
                 ImGuiHelper.ToolTip(
                     L.T(

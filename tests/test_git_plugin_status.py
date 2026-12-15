@@ -24,6 +24,32 @@ class Status(unittest.TestCase):
   (self.repo/'source').write_text(value); self.git('add','.'); self.git('commit','-qm',value); return self.git('rev-parse','HEAD')
  def installed(self,sha):
   self.source['installedVersion']=sha; w.write_build_manifest(self.target,self.source['url'],'Fixture',sha)
+ def test_idle_heartbeat_and_event_invalidation(self):
+  self.source['update']=False; self.worker.save_state(self.source)
+  status=self.target/'.git-status.json'; heartbeat=self.worker.home/'heartbeat.json'
+  ticks=[]; original_sleep=w.time.sleep
+  def tick(seconds):
+   if seconds!=1: return original_sleep(seconds)
+   ticks.append((json.loads(heartbeat.read_text())['time'], status.stat().st_ino, json.loads(status.read_text())))
+   if len(ticks)==1:
+    heartbeat.unlink()
+    (self.target/'config/settings.txt').write_text('changed')
+   elif len(ticks)==2:
+    (self.target/'Fixture.dll').write_bytes(b'MZdifferent')
+   elif len(ticks)==3:
+    raise KeyboardInterrupt()
+  with mock.patch.object(w.time,'sleep',side_effect=tick), self.assertRaises(KeyboardInterrupt):
+   self.worker.serve()
+  self.assertGreater(ticks[1][0],0)
+  self.assertEqual(ticks[0][1],ticks[1][1])
+  self.assertEqual(self.a,ticks[1][2]['verifiedInstalledVersion'])
+  self.assertNotIn('verifiedInstalledVersion',ticks[2][2])
+ def test_existing_link_changed_before_update(self):
+  checkout=self.target/'.git-source'
+  subprocess.run(['git','-C',str(checkout),'remote','set-url','origin',str(self.root/'other')],check=True)
+  with self.assertRaisesRegex(w.InstallError,'relinked'):
+   self.worker.install(str(self.repo),True,expected=self.source)
+  self.assertEqual(b'MZfixture',(self.target/'Fixture.dll').read_bytes())
  def test_behind_noop_ahead_diverged(self):
   self.worker.check_status(self.source); self.assertEqual(('behind',2),(self.source['revisionState'],self.source['behind']))
   self.installed(self.c); self.worker.check_status(self.source); self.assertEqual('current',self.source['revisionState'])

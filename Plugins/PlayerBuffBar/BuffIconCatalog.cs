@@ -278,8 +278,16 @@ namespace PlayerBuffBar
             return false;
         }
 
+        private static readonly char[] InvalidFileNameChars = Path.GetInvalidFileNameChars();
+
+        internal static string CacheKey(string watchId)
+        {
+            var key = watchId.Trim();
+            return key.IndexOfAny(InvalidFileNameChars) < 0 ? key : SanitizeFileName(key);
+        }
+
         internal static string BuildCacheFileName(string watchId, string extension = ".webp") =>
-            SanitizeFileName(watchId.Trim().ToLowerInvariant()) + extension;
+            CacheKey(watchId).ToLowerInvariant() + extension;
 
         private static readonly HashSet<string> ReservedResourceWatchIds = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -337,7 +345,7 @@ namespace PlayerBuffBar
 
         private static string SanitizeFileName(string value)
         {
-            foreach (var c in Path.GetInvalidFileNameChars())
+            foreach (var c in InvalidFileNameChars)
             {
                 value = value.Replace(c, '_');
             }
@@ -345,14 +353,15 @@ namespace PlayerBuffBar
             return value;
         }
 
-        internal static bool MatchesBuffKey(string buffKey, string watchId)
-        {
-            if (string.IsNullOrWhiteSpace(buffKey) || string.IsNullOrWhiteSpace(watchId))
-            {
-                return false;
-            }
+        internal static string[] CompileWatchPatterns(string watchId) =>
+            ExpandWatchPatterns(watchId.Trim())
+                .Where(pattern => !string.IsNullOrWhiteSpace(pattern))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
 
-            foreach (var candidate in ExpandWatchPatterns(watchId.Trim()))
+        internal static bool MatchesBuffKey(string buffKey, ReadOnlySpan<string> patterns)
+        {
+            foreach (var candidate in patterns)
             {
                 if (ContainsInsensitive(buffKey, candidate))
                 {

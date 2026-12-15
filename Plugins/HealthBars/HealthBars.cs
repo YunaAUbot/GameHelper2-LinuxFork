@@ -23,8 +23,30 @@ namespace HealthBars
     /// <summary>
     ///     <see cref="HealthBars" /> plugin.
     /// </summary>
-    public sealed class HealthBars : PCore<HealthBarsSettings>
+    public sealed class HealthBars : PCore<HealthBarsSettings>, IDiagnosticProvider
     {
+        private struct BarCounts
+        {
+            public int Checked;
+            public int Projected;
+            public int Culled;
+            public int Drawn;
+
+            public readonly object Snapshot() => new { examined = this.Checked, projected = this.Projected, culled = this.Culled, drawn = this.Drawn };
+        }
+
+        private BarCounts players, monsters, pointsOfInterest;
+        private string status = "not-drawn";
+
+        /// <inheritdoc />
+        public object GetDiagnostics() => new
+        {
+            status = this.status,
+            players = this.players.Snapshot(),
+            monsters = this.monsters.Snapshot(),
+            pointsOfInterest = this.pointsOfInterest.Snapshot(),
+        };
+
         private readonly List<string> textureToValidate = new()
         {
             "full_bar.png",
@@ -172,96 +194,82 @@ namespace HealthBars
         /// <inheritdoc />
         public override void DrawUI()
         {
-            var cAreaInstance = Core.States.InGameStateObject.CurrentAreaInstance;
-            var cWorldInstance = Core.States.InGameStateObject.CurrentWorldInstance;
-            if ((!this.Settings.DrawInTown && cWorldInstance.AreaDetails.IsTown) ||
-                (!this.Settings.DrawInHideout && cWorldInstance.AreaDetails.IsHideout))
-            {
-                return;
-            }
-
+            this.players = this.monsters = this.pointsOfInterest = default;
             if (Core.States.GameCurrentState != GameStateTypes.InGameState)
             {
+                this.status = "outside-game";
                 return;
             }
 
             if (!this.Settings.DrawWhenGameInBackground && !Core.Process.Foreground)
             {
+                this.status = "background";
                 return;
             }
 
-            if (Core.States.InGameStateObject.GameUi.IsAnyLargePanelOpen)
+            var inGame = Core.States.InGameStateObject;
+            var areaDetails = inGame.CurrentWorldInstance.AreaDetails;
+            if ((!this.Settings.DrawInTown && areaDetails.IsTown) ||
+                (!this.Settings.DrawInHideout && areaDetails.IsHideout) ||
+                inGame.GameUi.IsAnyLargePanelOpen)
             {
+                this.status = "area-or-panel-hidden";
                 return;
             }
 
+            this.status = "visible";
             this.UpdateOncePerDraw();
-            foreach (var entity in cAreaInstance.AwakeEntities)
+            foreach (var pair in inGame.CurrentAreaInstance.AwakeEntities)
             {
-                if (!entity.Value.IsValid || entity.Value.EntityState == EntityStates.Useless ||
-                    entity.Value.EntityType == EntityTypes.Renderable ||
-                    entity.Value.EntityState == EntityStates.PinnacleBossHidden)
+                var entity = pair.Value;
+                if (!entity.IsValid || entity.EntityState is EntityStates.Useless or EntityStates.PinnacleBossHidden)
                 {
                     continue;
                 }
 
-                switch (entity.Value.EntityType)
+                if (entity.EntityType == EntityTypes.Player)
                 {
-                    case EntityTypes.Player:
-                        if (entity.Value.EntitySubtype == EntitySubtypes.PlayerOther)
-                        {
-                            if (entity.Value.EntityState == EntityStates.PlayerLeader)
-                            {
-                                this.DrawHealthbar(entity.Value, this.Settings.Player["leader"], (int)Rarity.Rare);
-                            }
-                            else
-                            {
-                                this.DrawHealthbar(entity.Value, this.Settings.Player["member"], (int)Rarity.Rare);
-                            }
-                        }
-                        else
-                        {
-                            this.DrawHealthbar(entity.Value, this.Settings.Player["self"], (int)Rarity.Rare, true);
-                        }
+                    var self = entity.EntitySubtype != EntitySubtypes.PlayerOther;
+                    var group = self ? "self" : entity.EntityState == EntityStates.PlayerLeader ? "leader" : "member";
+                    this.DrawHealthbar(entity, this.Settings.Player[group], (int)Rarity.Rare, ref this.players, self);
+                }
+                else if (entity.EntityType == EntityTypes.Monster)
+                {
+                    this.DrawMonster(entity);
+                }
+            }
+        }
 
-                        break;
-                    case EntityTypes.Monster:
-                        if (entity.Value.EntitySubtype == EntitySubtypes.POIMonster)
-                        {
-                            if (!this.Settings.POIMonster.TryGetValue(entity.Value.EntityCustomGroup, out var poiConfig))
-                            {
-                                poiConfig = this.Settings.POIMonster[-1];
-                            }
+        private void DrawMonster(Entity entity)
+        {
+            if (entity.EntitySubtype == EntitySubtypes.POIMonster)
+            {
+                if (!this.Settings.POIMonster.TryGetValue(entity.EntityCustomGroup, out var config))
+                {
+                    config = this.Settings.POIMonster[-1];
+                }
 
-                            this.DrawHealthbar(entity.Value, poiConfig,
-                                entity.Value.TryGetComponent<ObjectMagicProperties>(out var oComp) ?
-                                (int)oComp.Rarity :
-                                (int)Rarity.Rare);
-                        }
-                        else if (entity.Value.EntityState == EntityStates.MonsterFriendly)
-                        {
-                            this.DrawHealthbar(entity.Value, this.Settings.Monster["friendly"], (int)Rarity.Rare);
-                        }
-                        else if (entity.Value.TryGetComponent<ObjectMagicProperties>(out var oComp))
-                        {
-                            switch (oComp.Rarity)
-                            {
-                                case Rarity.Normal:
-                                    this.DrawHealthbar(entity.Value, this.Settings.Monster["white"], (int)Rarity.Normal);
-                                    break;
-                                case Rarity.Magic:
-                                    this.DrawHealthbar(entity.Value, this.Settings.Monster["magic"], (int)Rarity.Magic);
-                                    break;
-                                case Rarity.Rare:
-                                    this.DrawHealthbar(entity.Value, this.Settings.Monster["rare"], (int)Rarity.Rare);
-                                    break;
-                                case Rarity.Unique:
-                                    this.DrawHealthbar(entity.Value, this.Settings.Monster["unique"], (int)Rarity.Unique);
-                                    break;
-                            }
-                        }
-
-                        break;
+                var rarity = config.Enable && entity.TryGetComponent<ObjectMagicProperties>(out var properties)
+                    ? properties.Rarity : Rarity.Rare;
+                this.DrawHealthbar(entity, config, (int)rarity, ref this.pointsOfInterest);
+            }
+            else if (entity.EntityState == EntityStates.MonsterFriendly)
+            {
+                this.DrawHealthbar(entity, this.Settings.Monster["friendly"], (int)Rarity.Rare, ref this.monsters);
+            }
+            else if (entity.TryGetComponent<ObjectMagicProperties>(out var magic))
+            {
+                var group = magic.Rarity switch
+                {
+                    Rarity.Normal => "white",
+                    Rarity.Magic => "magic",
+                    Rarity.Rare => "rare",
+                    Rarity.Unique => "unique",
+                    _ => null,
+                };
+                if (group != null)
+                {
+                    this.DrawHealthbar(entity, this.Settings.Monster[group], (int)magic.Rarity, ref this.monsters);
                 }
             }
         }
@@ -269,6 +277,7 @@ namespace HealthBars
         /// <inheritdoc />
         public override void OnDisable()
         {
+            this.bPositions.Clear();
             this.textures.cleanup(this.TexturesPath);
             this.onAreaChange?.Cancel();
             this.onAreaChange = null;
@@ -303,26 +312,25 @@ namespace HealthBars
             File.WriteAllText(this.SettingPathname, settingsData);
         }
 
-        private void DrawHealthbar(Entity entity, Config healthbarConfig, int rarity, bool isSelf = false)
+        private void DrawHealthbar(Entity entity, Config healthbarConfig, int rarity, ref BarCounts counts, bool isSelf = false)
         {
-            if (!healthbarConfig.Enable)
-            {
-                return;
-            }
-
-            if (!entity.TryGetComponent<Render>(out var rComp))
+            counts.Checked++;
+            if (!healthbarConfig.Enable || !entity.TryGetComponent<Render>(out var rComp))
             {
                 return;
             }
 
             var curPos = rComp.WorldPosition;
             curPos.Z -= rComp.ModelBounds.Z + healthbarConfig.Shift.Y;
-            var location = Core.States.InGameStateObject.CurrentWorldInstance.WorldToScreen(curPos, curPos.Z);
-            location.X += healthbarConfig.Shift.X;
-            if (!entity.TryGetComponent<Life>(out var hComp))
+            if (!Core.States.InGameStateObject.CurrentWorldInstance.TryWorldToScreen(
+                new Vector2(curPos.X, curPos.Y), curPos.Z, out var location))
             {
+                if (this.Settings.InterpolatePosition) this.bPositions.Remove(entity.Id);
                 return;
             }
+
+            counts.Projected++;
+            location.X += healthbarConfig.Shift.X;
 
             if (this.Settings.InterpolatePosition)
             {
@@ -334,12 +342,26 @@ namespace HealthBars
                 this.bPositions[entity.Id] = location;
             }
 
-            var ptr = ImGui.GetBackgroundDrawList();
             var start = location - healthbarConfig.HalfOfScale;
             var end = location + healthbarConfig.HalfOfScale;
+            var window = Core.Process.WindowArea;
+            // Keep bars whose text or graduation marks still intersect the viewport.
+            var textHeight = healthbarConfig.ShowText ? this.fontSize.Y : 0f;
+            if (start.X > window.Width || MathF.Max(end.X, start.X + 8f * textHeight) < 0 ||
+                end.Y < -1f || start.Y - textHeight > window.Height + 1f)
+            {
+                counts.Culled++;
+                return;
+            }
 
+            if (!entity.TryGetComponent<Life>(out var hComp))
+            {
+                return;
+            }
+
+            counts.Drawn++;
+            var ptr = ImGui.GetBackgroundDrawList();
             ptr.AddRectFilled(start, end, ImGuiHelper.Color(healthbarConfig.BackgroundColor));
-            var (hb_ptr, _, _) = this.textures.GetTexture(this.textureToValidate[0]);
 
             // Ward behaves like Life (only lost once HP hits 1), so fold it into the health
             // bar: a 50 Life / 50 Ward entity reads as a single 100-health pool.
@@ -354,12 +376,12 @@ namespace HealthBars
             }
             else
             {
+                var (hb_ptr, _, _) = this.textures.GetTexture(this.textureToValidate[0]);
                 ptr.AddImage(hb_ptr, start, healthEnd, Vector2.Zero, Vector2.One, healthColor);
             }
 
             if (isSelf && this.Settings.ShowManaRatherThanESOnSelf)
             {
-                var (es_ptr, _, _) = this.textures.GetTexture(this.textureToValidate[1]);
                 var manaEnd = end - (Vector2.UnitX * healthbarConfig.Scale * (100 - hComp.Mana.CurrentInPercent()) / 100f);
                 if (this.nativeGpu)
                 {
@@ -367,6 +389,7 @@ namespace HealthBars
                 }
                 else
                 {
+                    var (es_ptr, _, _) = this.textures.GetTexture(this.textureToValidate[1]);
                     ptr.AddImage(es_ptr, start, manaEnd, Vector2.Zero, Vector2.One, ImGuiHelper.Color(healthbarConfig.ESColor));
                 }
             }
@@ -374,7 +397,6 @@ namespace HealthBars
             {
                 if (hComp.EnergyShield.Total > 0)
                 {
-                    var (es_ptr, _, _) = this.textures.GetTexture(this.textureToValidate[1]);
                     var esEnd = end - (Vector2.UnitX * healthbarConfig.Scale * (100 - hComp.EnergyShield.CurrentInPercent()) / 100f);
                     if (this.nativeGpu)
                     {
@@ -382,6 +404,7 @@ namespace HealthBars
                     }
                     else
                     {
+                        var (es_ptr, _, _) = this.textures.GetTexture(this.textureToValidate[1]);
                         ptr.AddImage(es_ptr, start, esEnd, Vector2.Zero, Vector2.One, ImGuiHelper.Color(healthbarConfig.ESColor));
                     }
                 }
@@ -403,8 +426,9 @@ namespace HealthBars
 
         private void UpdateOncePerDraw()
         {
-            this.graduationsThickness = ImGui.GetFontSize() / 9f;
-            this.fontSize = new(0f, ImGui.GetFontSize());
+            var size = ImGui.GetFontSize();
+            this.graduationsThickness = size / 9f;
+            this.fontSize = new(0f, size);
         }
 
         private static int CombinedHealthPercent(Life life)

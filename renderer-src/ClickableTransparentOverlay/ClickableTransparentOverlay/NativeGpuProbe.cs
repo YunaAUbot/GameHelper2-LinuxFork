@@ -19,6 +19,12 @@ namespace ClickableTransparentOverlay
         private static bool? interactive;
         private static bool? keyboardCapture;
         private static bool menuInput;
+        private static int session;
+        internal static long BytesSent => transport?.BytesSent ?? 0;
+        internal static long FramesSent => transport?.FramesSent ?? 0;
+        internal static long FramesSkipped => transport?.FramesSkipped ?? 0;
+        internal static NativeWindowState WindowState { get; private set; }
+        internal static bool NeedsPresent { get; private set; }
         private NativeGpuProbe() { }
 
         internal static bool TryStart(Rectangle bounds)
@@ -30,9 +36,30 @@ namespace ClickableTransparentOverlay
                 var helper = Path.Combine(baseDirectory, "gamehelper2-gpu-overlay");
                 if (!File.Exists(helper)) return false;
                 var unixHelper = "/" + helper.Substring(3).Replace('\\', '/');
-                heartbeatWindowsPath = $@"Z:\tmp\gamehelper2-gpu-overlay-{Environment.ProcessId}.alive";
+                var ownerSetting = Environment.GetEnvironmentVariable("GAMEHELPER2_OVERLAY_OWNER_PID");
+                var heartbeatSetting = Environment.GetEnvironmentVariable("GAMEHELPER2_OVERLAY_HEARTBEAT");
+                var ownerPid = 0;
+                if (ownerSetting is not null &&
+                    (!int.TryParse(ownerSetting, System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out ownerPid) || ownerPid <= 0))
+                    throw new ArgumentException("Invalid overlay owner PID");
+                var unixHeartbeat = heartbeatSetting ?? $"/tmp/gamehelper2-gpu-overlay-{Environment.ProcessId}.alive";
+                // Reject Windows separators, quoting/control characters and traversal:
+                // this path is passed through start.exe and mapped onto Wine's Z drive.
+                if (!unixHeartbeat.StartsWith("/", StringComparison.Ordinal) ||
+                    unixHeartbeat.StartsWith("//", StringComparison.Ordinal) ||
+                    unixHeartbeat.IndexOfAny(new[] { '\\', '"', ':', '*', '?', '<', '>', '|' }) >= 0)
+                    throw new ArgumentException("Invalid overlay heartbeat path");
+                foreach (var character in unixHeartbeat)
+                    if (char.IsControl(character))
+                        throw new ArgumentException("Invalid overlay heartbeat path");
+                foreach (var segment in unixHeartbeat.Split('/'))
+                    if (segment == "." || segment == "..")
+                        throw new ArgumentException("Invalid overlay heartbeat path");
+                if (unixHeartbeat.EndsWith("/", StringComparison.Ordinal))
+                    throw new ArgumentException("Invalid overlay heartbeat path");
+                heartbeatWindowsPath = @"Z:" + unixHeartbeat.Replace('/', '\\');
                 heartbeat = new NativeGpuHeartbeat(heartbeatWindowsPath, bounds, TimeSpan.FromSeconds(1));
-                var unixHeartbeat = "/tmp/" + Path.GetFileName(heartbeatWindowsPath);
                 using var reservation = new TcpListener(IPAddress.Loopback, 0);
                 reservation.Start();
                 var port = ((IPEndPoint)reservation.LocalEndpoint).Port;
@@ -47,11 +74,15 @@ namespace ClickableTransparentOverlay
                     // Zero disables the native helper's legacy wall-clock expiry.
                     // Authenticated shutdown plus the owner heartbeat still bound
                     // cleanup without making every healthy overlay die after an hour.
-                    Arguments = $"/unix \"{unixHelper}\" {bounds.X} {bounds.Y} {bounds.Width} {bounds.Height} 0 \"{unixHeartbeat}\" {port} {Convert.ToHexString(token)}",
+                    Arguments = $"/unix \"{unixHelper}\" {bounds.X} {bounds.Y} {bounds.Width} {bounds.Height} 0 \"{unixHeartbeat}\" {port} {Convert.ToHexString(token)} {ownerPid}",
                     UseShellExecute = false,
                     CreateNoWindow = true,
                 });
-                if (transport.WaitForReady(TimeSpan.FromSeconds(3))) return true;
+                if (transport.WaitForReady(TimeSpan.FromSeconds(3)))
+                {
+                    session = transport.Session;
+                    return true;
+                }
                 Stop();
                 return false;
             }
@@ -65,53 +96,91 @@ namespace ClickableTransparentOverlay
 
         internal static void ToggleMenuInput() => menuInput = !menuInput;
 
-        internal static void InvalidateFont() => fontSent = false;
+        internal static void InvalidateFont()
+        {
+            fontSent = false;
+            NeedsPresent = true;
+        }
+
+        private static bool TransferAssets(ImGuiRenderer renderer, out IntPtr fontTexture)
+        {
+            var font = renderer.GetNativeFontAtlas();
+            fontTexture = font.TextureId;
+            if (session == 0) return false;
+            if (!fontSent && font.Pixels.Length > 0)
+            {
+                if (!transport.TryQueue(NativeGpuFrameProtocol.SerializeFont(font.Pixels, font.Width, font.Height), session)) return false;
+                fontSent = true;
+            }
+            while (renderer.TryPeekNativeTextureDelete(out var textureId))
+            {
+                if (!transport.TryQueue(NativeGpuFrameProtocol.SerializeTextureDelete(textureId), session)) return false;
+                renderer.MarkNativeTextureDeleteInFlight(textureId);
+            }
+            if (renderer.NextNativeTexture is { } texture)
+            {
+                var message = NativeGpuFrameProtocol.SerializeTexture(texture.Id.ToInt64(), texture.Pixels, texture.Width, texture.Height, texture.UploadOffset);
+                if (!transport.TryQueue(message, session)) return false;
+                renderer.MarkNativeTextureChunkSent(texture.Id, message.Pixels.Length);
+            }
+            return true;
+        }
+
+        internal static void SkipPresent(ImGuiRenderer renderer)
+        {
+            TransferAssets(renderer, out _);
+            transport.SkipFrame();
+        }
 
         internal static void Present(ImGuiNET.ImDrawDataPtr drawData, ImGuiRenderer renderer)
         {
-            if (transport is null) return;
-            try
-            {
-                var font = renderer.GetNativeFontAtlas();
-                if (!fontSent && font.Pixels.Length > 0)
-                {
-                    if (transport.TrySend(NativeGpuFrameProtocol.SerializeFont(font.Pixels, font.Width, font.Height))) fontSent = true;
-                    else return;
-                }
-                foreach (var textureId in renderer.GetPendingNativeTextureDeletes())
-                {
-                    if (!transport.TrySend(NativeGpuFrameProtocol.SerializeTextureDelete(textureId))) return;
-                    renderer.MarkNativeTextureDeleteInFlight(textureId);
-                }
-                var pendingTextures = renderer.GetPendingNativeTextures();
-                if (pendingTextures.Length > 0)
-                {
-                    var texture = pendingTextures[0];
-                    var message = NativeGpuFrameProtocol.SerializeTexture(texture.Id.ToInt64(), texture.Pixels, texture.Width, texture.Height, texture.UploadOffset);
-                    if (!transport.TrySend(message)) return;
-                    renderer.MarkNativeTextureChunkSent(texture.Id, message.Length - 32);
-                }
-                transport.TrySend(NativeGpuFrameProtocol.Serialize(drawData, font.TextureId));
-            }
-            catch { fontSent = false; }
+            if (TransferAssets(renderer, out var fontTexture) &&
+                transport.TryQueue(NativeGpuFrameProtocol.Serialize(drawData, fontTexture), session))
+                NeedsPresent = false;
+            else
+                transport.SkipFrame();
         }
 
         internal static void SetInteractive(bool wantsInput)
         {
-            if (transport is null || interactive == wantsInput) return;
-            if (transport.TrySend(NativeGpuFrameProtocol.SerializeInputMode(wantsInput))) interactive = wantsInput;
+            if (session == 0 || interactive == wantsInput) return;
+            if (transport.TryQueue(NativeGpuFrameProtocol.SerializeMode(NativeGpuFrameProtocol.InputModeMagic, wantsInput), session))
+            {
+                interactive = wantsInput;
+                NeedsPresent = true;
+            }
         }
 
         internal static void SetKeyboardCapture(bool wantsInput)
         {
-            if (transport is null || keyboardCapture == wantsInput) return;
-            if (transport.TrySend(NativeGpuFrameProtocol.SerializeKeyboardMode(wantsInput))) keyboardCapture = wantsInput;
+            if (session == 0 || keyboardCapture == wantsInput) return;
+            if (transport.TryQueue(NativeGpuFrameProtocol.SerializeMode(NativeGpuFrameProtocol.KeyboardModeMagic, wantsInput), session))
+            {
+                keyboardCapture = wantsInput;
+                NeedsPresent = true;
+            }
         }
 
         internal static void PollInput(ImGuiInputHandler input, ImGuiRenderer renderer)
         {
-            while (transport is not null && transport.TryReadEvent(out var kind, out var code, out var down, out var value, out var value2))
+            var current = transport.Session;
+            if (current != session)
             {
+                if (session != 0) PrepareReconnect(input, renderer);
+                session = current;
+            }
+            if (session == 0)
+            {
+                transport.StartReconnectIfNeeded();
+                return;
+            }
+            while (transport.TryReadEvent(out var kind, out var code, out var down, out var value, out var value2))
+            {
+                if (kind == NativeGpuFrameProtocol.WindowStateMagic)
+                {
+                    WindowState = (NativeWindowState)code;
+                    continue;
+                }
                 if (kind == NativeGpuFrameProtocol.KeyInputMagic)
                 {
                     input.AddNativeKey((uint)code, down, value);
@@ -142,20 +211,26 @@ namespace ClickableTransparentOverlay
         {
             interactive = null;
             keyboardCapture = null;
-            fontSent = false;
+            InvalidateFont();
+            WindowState = NativeWindowState.Foreground;
             input.ResetNativeInput();
             renderer.ResetNativeTransferStateForReconnect();
         }
 
         internal static void Stop()
         {
-            try { transport?.TrySend(NativeGpuFrameProtocol.SerializeShutdown()); } catch { }
+            transport?.TrySend(NativeGpuFrameProtocol.SerializeShutdown());
+            transport?.Dispose();
+            transport = null;
+            session = 0;
+            WindowState = NativeWindowState.Foreground;
+            NeedsPresent = false;
             heartbeat?.Dispose(); heartbeat = null;
             if (heartbeatWindowsPath is not null)
             {
                 try { File.WriteAllText(heartbeatWindowsPath, "-1 0 0 0 0 0\n"); } catch { }
             }
-            transport?.Dispose(); transport = null; fontSent = false; interactive = null; keyboardCapture = null; menuInput = false;
+            fontSent = false; interactive = null; keyboardCapture = null; menuInput = false;
             NativeKeyState.Reset();
             heartbeatWindowsPath = null;
         }

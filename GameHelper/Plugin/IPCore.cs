@@ -6,6 +6,13 @@ namespace GameHelper.Plugin
 {
     using System.Collections.Generic;
 
+    /// <summary>Optional frame work independent of whether the plugin's overlay is drawn.</summary>
+    public interface IPluginUpdate
+    {
+        /// <summary>Perform bounded work on the host frame thread after game data is updated.</summary>
+        void Update();
+    }
+
     /// <summary>
     ///     Interface for creating plugins.
     /// </summary>

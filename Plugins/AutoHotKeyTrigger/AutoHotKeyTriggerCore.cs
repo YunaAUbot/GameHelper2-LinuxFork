@@ -7,7 +7,6 @@ namespace AutoHotKeyTrigger
     using System;
     using System.Collections.Generic;
     using System.IO;
-    using System.Linq;
     using System.Numerics;
     using ClickableTransparentOverlay.Win32;
     using Coroutine;
@@ -26,8 +25,32 @@ namespace AutoHotKeyTrigger
     /// <summary>
     ///     <see cref="AutoHotKeyTrigger" /> plugin.
     /// </summary>
-    public sealed class AutoHotKeyTriggerCore : PCore<AutoHotKeyTriggerSettings>
+    public sealed class AutoHotKeyTriggerCore : PCore<AutoHotKeyTriggerSettings>, IDiagnosticProvider
     {
+        private string ruleStatus = "not-drawn";
+        private int enabledRules;
+        private int coolingDown;
+        private int triggered;
+        private int? lastConditionIndex;
+        private int? lastRuleIndex;
+        private long? lastContextMs;
+        private Action<string>? ruleLogger;
+
+        /// <inheritdoc />
+        public object GetDiagnostics() => new
+        {
+            status = this.ruleStatus,
+            enabledRules = this.enabledRules,
+            coolingDown = this.coolingDown,
+            triggered = this.triggered,
+            lastRuleIndex = this.lastRuleIndex,
+            lastConditionIndex = this.lastConditionIndex,
+            contextAgeMs = Environment.TickCount64 - this.lastContextMs,
+            markerScanEnabled = this.Settings.ScanUniqueInvulnMarkers,
+            trackedUniques = this.Settings.ScanUniqueInvulnMarkers ? this.lastInvulnReport.Count : 0,
+            autoQuitEnabled = this.Settings.EnableAutoQuit,
+        };
+
         private readonly List<(string name, Profile value)> clonesToAdd = new();
         private readonly Vector4 impTextColor = new(255, 255, 0, 255);
         private readonly Vector2 size = new(624, 380);
@@ -36,15 +59,14 @@ namespace AutoHotKeyTrigger
         private bool isDebugWindowHovered = false;
         private DateTime lastInvulnScan = DateTime.MinValue;
         private readonly Dictionary<uint, string> lastInvulnReport = new();
+        private readonly HashSet<uint> seenInvulnEntities = new();
+        private readonly List<string> invulnMarkers = new();
         private ActiveCoroutine? onAreaChange;
         private string debugMessage = string.Empty;
         private string newProfileName = string.Empty;
         private bool stopShowingAutoQuitWarning = false;
 
         private string SettingPathname => Path.Join(this.DllDirectory, "config", "settings.txt");
-        private bool ShouldExecuteAutoQuit =>
-            this.Settings.EnableAutoQuit &&
-            this.Settings.AutoQuitCondition.Evaluate();
 
         /// <inheritdoc />
         public override void DrawSettings()
@@ -201,66 +223,93 @@ namespace AutoHotKeyTrigger
                 ImGui.End();
             }
 
-            this.AutoQuitWarningUi();
-            if (!this.ShouldExecutePlugin())
+            this.enabledRules = this.coolingDown = this.triggered = 0;
+            this.lastRuleIndex = this.lastConditionIndex = null;
+            Profile? profile = null;
+            if (!string.IsNullOrEmpty(this.Settings.CurrentProfile) &&
+                this.Settings.Profiles.TryGetValue(this.Settings.CurrentProfile, out profile))
             {
-                return;
+                foreach (var rule in profile.Rules)
+                {
+                    if (rule.Enabled) this.enabledRules++;
+                }
             }
 
-            DynamicCondition.UpdateState();
-            if (this.ShouldExecuteAutoQuit ||
-                (this.Settings.EnableAutoQuitKey &&
-                Utils.IsKeyPressedAndNotTimeout(this.Settings.AutoQuitKey, 200)))
+            var manualQuit = this.Settings.EnableAutoQuitKey && Utils.IsKeyPressedAndNotTimeout(this.Settings.AutoQuitKey, 200);
+            var dump = Utils.IsKeyPressedAndNotTimeout(this.Settings.DumpStatusEffectOnMe, 200);
+            var needsGuards = this.enabledRules != 0 || this.Settings.EnableAutoQuit || manualQuit || dump;
+            var canExecute = needsGuards && this.ShouldExecutePlugin();
+
+            // A warning in town or hideout needs current state even when execution is blocked.
+            // In an enabled hideout, evaluate the condition only once for both consumers.
+            var warn = this.Settings.EnableAutoQuit && !this.stopShowingAutoQuitWarning &&
+                Core.States.GameCurrentState == GameStateTypes.InGameState &&
+                (Core.States.InGameStateObject.CurrentWorldInstance.AreaDetails.IsTown ||
+                 Core.States.InGameStateObject.CurrentWorldInstance.AreaDetails.IsHideout);
+            var evaluateQuit = this.Settings.EnableAutoQuit && (canExecute || warn);
+            var runRules = canExecute && this.enabledRules != 0;
+            if (runRules && Core.GHSettings.EnableControllerMode)
+            {
+                runRules = this.Block("controller", "Controller mode enabled. This plugin doesn't support controllers.");
+            }
+            else if (runRules && Core.States.InGameStateObject.GameUi.ChatParent.IsChatActive)
+            {
+                runRules = this.Block("chat", "Chat window is active, so can not drink flasks or trigger skills.");
+            }
+
+            if (evaluateQuit || runRules)
+            {
+                DynamicCondition.UpdateState();
+                this.lastContextMs = Environment.TickCount64;
+            }
+
+            var autoQuit = evaluateQuit && this.Settings.AutoQuitCondition.Evaluate();
+            if (this.Settings.EnableAutoQuit) this.AutoQuitWarningUi(warn && autoQuit);
+            if (canExecute && (autoQuit || manualQuit))
             {
                 MiscHelper.KillTCPConnectionForProcess(Core.Process.Pid);
             }
 
-            if (Utils.IsKeyPressedAndNotTimeout(this.Settings.DumpStatusEffectOnMe, 200))
+            if (canExecute && dump &&
+                Core.States.InGameStateObject.CurrentAreaInstance.Player.TryGetComponent<Buffs>(out var buff))
             {
-                if (Core.States.InGameStateObject.CurrentAreaInstance.Player.TryGetComponent<Buffs>(out var buff))
+                var data = new System.Text.StringBuilder().AppendLine("===========================================");
+                foreach (var statusEffect in buff.StatusEffects)
                 {
-                    var data = "===========================================" + Environment.NewLine;
-                    foreach (var statusEffect in buff.StatusEffects)
-                    {
-                        data += $"{statusEffect.Key} {statusEffect.Value}\n";
-                    }
-
-                    if (!string.IsNullOrEmpty(data))
-                    {
-                        File.AppendAllText(Path.Join(this.DllDirectory, "player_status_effect.txt"), data + Environment.NewLine);
-                    }
+                    data.AppendLine($"{statusEffect.Key} {statusEffect.Value}");
                 }
+
+                File.AppendAllText(Path.Join(this.DllDirectory, "player_status_effect.txt"), data.AppendLine().ToString());
             }
 
-            if (Core.GHSettings.EnableControllerMode)
+            if (needsGuards && !canExecute) return;
+            if (profile == null)
             {
-                // this is actually disabled in <see cref="MiscHelper.KeyUp"/> function.
-                // follow is done just to provide debug msg to end users.
-                this.debugMessage = "Controller mode enabled. this plugin doesn't support controllers";
+                this.Block("no-profile", "No valid profile selected.");
                 return;
             }
 
-            if (string.IsNullOrEmpty(this.Settings.CurrentProfile))
+            if (this.enabledRules == 0)
             {
-                this.debugMessage = "No Profile Selected.";
+                this.Block("idle", "No rules enabled.");
                 return;
             }
 
-            if (!this.Settings.Profiles.ContainsKey(this.Settings.CurrentProfile))
+            if (!runRules) return;
+            this.ruleStatus = "evaluating";
+            this.ruleLogger ??= this.DebugLog;
+            for (var index = 0; index < profile.Rules.Count; index++)
             {
-                this.debugMessage = $"{this.Settings.CurrentProfile} not found.";
-                return;
-            }
-
-            if (Core.States.InGameStateObject.GameUi.ChatParent.IsChatActive)
-            {
-                this.debugMessage = "Chat window is active, so can not drink flasks or trigger skills.";
-                return;
-            }
-
-            foreach (var rule in this.Settings.Profiles[this.Settings.CurrentProfile].Rules)
-            {
-                rule.Execute(this.DebugLog);
+                var rule = profile.Rules[index];
+                if (!rule.Enabled) continue;
+                rule.Execute(this.ruleLogger);
+                if (rule.CoolingDown) this.coolingDown++;
+                if (rule.Triggered) this.triggered++;
+                if (rule.LastConditionIndex.HasValue)
+                {
+                    this.lastRuleIndex = index;
+                    this.lastConditionIndex = rule.LastConditionIndex;
+                }
             }
         }
 
@@ -286,7 +335,8 @@ namespace AutoHotKeyTrigger
             }
 
             var area = Core.States.InGameStateObject.CurrentAreaInstance;
-            var seen = new HashSet<uint>();
+            this.seenInvulnEntities.Clear();
+            var markers = this.invulnMarkers;
             foreach (var pair in area.AwakeEntities)
             {
                 var entity = pair.Value;
@@ -301,8 +351,8 @@ namespace AutoHotKeyTrigger
                     continue;
                 }
 
-                seen.Add(entity.Id);
-                var markers = new List<string>();
+                this.seenInvulnEntities.Add(entity.Id);
+                markers.Clear();
                 if (entity.TryGetComponent<Stats>(out var stats))
                 {
                     CollectInvulnStats(stats.StatsChangedByBuffAndActions, "stat", markers);
@@ -344,11 +394,16 @@ namespace AutoHotKeyTrigger
                 }
             }
 
-            // Forget monsters that are no longer awake so a re-encounter logs fresh.
-            foreach (var goneId in this.lastInvulnReport.Keys.Where(k => !seen.Contains(k)).ToList())
+            // Dictionary.Remove does not invalidate its enumerators on .NET.
+            foreach (var id in this.lastInvulnReport.Keys)
             {
-                this.lastInvulnReport.Remove(goneId);
+                if (!this.seenInvulnEntities.Contains(id))
+                {
+                    this.lastInvulnReport.Remove(id);
+                }
             }
+
+            markers.Clear();
         }
 
         private static void CollectInvulnStats(Dictionary<GameStats, int> stats, string prefix, List<string> markers)
@@ -430,66 +485,66 @@ namespace AutoHotKeyTrigger
             File.WriteAllText(this.SettingPathname, settingsData);
         }
 
+        private bool Block(string reason, string message)
+        {
+            this.ruleStatus = reason;
+            this.debugMessage = message;
+            return false;
+        }
+
         private bool ShouldExecutePlugin()
         {
             var cgs = Core.States.GameCurrentState;
             if (cgs != GameStateTypes.InGameState)
             {
-                this.debugMessage = $"Current game state isn't InGameState, it's {cgs}.";
-                return false;
+                return this.Block("outside-game", cgs == GameStateTypes.EscapeState
+                    ? this.PluginText.T("debug.pause_menu", "The pause menu is open.")
+                    : "Current game state isn't InGameState.");
             }
 
             if (!Core.Process.Foreground)
             {
-                this.debugMessage = "Game is minimized.";
-                return false;
+                return this.Block("background", "Game is not in the foreground.");
             }
 
             var areaDetails = Core.States.InGameStateObject.CurrentWorldInstance.AreaDetails;
             if (areaDetails.IsTown)
             {
-                this.debugMessage = "Player is in town.";
-                return false;
+                return this.Block("town", "Player is in town.");
             }
 
             if (!this.Settings.ShouldRunInHideout && areaDetails.IsHideout)
             {
-                this.debugMessage = "Player is in hideout & hideout execution is turned off.";
-                return false;
+                return this.Block("hideout", "Player is in hideout & hideout execution is turned off.");
             }
 
             if (Core.States.InGameStateObject.CurrentAreaInstance.Player.TryGetComponent<Life>(out var lifeComp))
             {
                 if (lifeComp.Health.Current <= 0)
                 {
-                    this.debugMessage = "Player is dead.";
-                    return false;
+                    return this.Block("dead", "Player is dead.");
                 }
             }
             else
             {
-                this.debugMessage = "Can not find player Life component.";
-                return false;
+                return this.Block("missing-life", "Can not find player Life component.");
             }
 
             if (Core.States.InGameStateObject.CurrentAreaInstance.Player.TryGetComponent<Buffs>(out var buffComp))
             {
                 if (buffComp.StatusEffects.ContainsKey("grace_period"))
                 {
-                    this.debugMessage = "Player has Grace Period.";
-                    return false;
+                    return this.Block("grace-period", "Player has Grace Period.");
                 }
             }
             else
             {
-                this.debugMessage = "Can not find player PlayerBuffs component.";
-                return false;
+                return this.Block("missing-buffs", "Can not find player PlayerBuffs component.");
             }
 
             if (!Core.States.InGameStateObject.CurrentAreaInstance.Player.TryGetComponent<Actor>(out var _))
             {
-                this.debugMessage = "Can not find player Actor component.";
-                return false;
+                return this.Block("missing-actor", "Can not find player Actor component.");
             }
 
             this.debugMessage = string.Empty;
@@ -513,13 +568,9 @@ namespace AutoHotKeyTrigger
             this.Settings.Profiles["ProfileEndGame"] = new();
         }
 
-        private void AutoQuitWarningUi()
+        private void AutoQuitWarningUi(bool open)
         {
-
-            if (!this.stopShowingAutoQuitWarning &&
-                (Core.States.InGameStateObject.CurrentWorldInstance.AreaDetails.IsTown ||
-                Core.States.InGameStateObject.CurrentWorldInstance.AreaDetails.IsHideout) &&
-                this.ShouldExecuteAutoQuit)
+            if (open)
             {
                 ImGui.OpenPopup("AutoQuitWarningUi");
             }

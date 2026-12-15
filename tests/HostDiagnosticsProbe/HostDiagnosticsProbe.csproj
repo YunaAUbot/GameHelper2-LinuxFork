@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RuntimeIdentifier />
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <NoWarn>$(NoWarn);CS0649</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../GameHelper/Plugin/PluginDiagnostics.cs" Link="PluginDiagnostics.cs" />
+    <Compile Include="../../GameHelper/Ui/PerformanceProfiler.cs" Link="PerformanceProfiler.cs" />
+    <Compile Include="../../GameHelper/Ui/PerformanceProfiler.Reports.cs" Link="PerformanceProfiler.Reports.cs" />
+  </ItemGroup>
+</Project>

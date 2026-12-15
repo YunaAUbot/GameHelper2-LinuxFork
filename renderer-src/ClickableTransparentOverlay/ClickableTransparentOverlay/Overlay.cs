@@ -328,6 +328,17 @@
         /// </summary>
         public bool VSync;
 
+        public bool UsesNativeRenderer => this.useNativeGpu;
+        public int BackgroundFPSLimit { get; set; } = 12;
+        public int MinimizedFPSLimit { get; set; } = 3;
+        public long NativeBytesSent => NativeGpuProbe.BytesSent;
+        public long NativeFramesSent => NativeGpuProbe.FramesSent;
+        public long NativeFramesSkipped => NativeGpuProbe.FramesSkipped;
+
+        public int MaxImageTextureWidth => this.useNativeGpu ? ImGuiRenderer.MaxNativeTextureWidth : int.MaxValue;
+        public int MaxImageTextureHeight => this.useNativeGpu ? ImGuiRenderer.MaxNativeTextureHeight : int.MaxValue;
+        public int AvailableImageTextureBytes => this.useNativeGpu ? this.renderer?.AvailableImageTextureBytes ?? 0 : int.MaxValue;
+
         /// <summary>
         /// Gets or sets the FPS Limits of the overlay.
         /// You can either use the <see cref="FPSLimit"/> or <see cref="VSync"/>.
@@ -538,7 +549,10 @@
         private void RunInfiniteLoop(CancellationToken token)
         {
             var stopwatch = Stopwatch.StartNew();
-            var nativeGpuFrameLimitValue = Environment.GetEnvironmentVariable("GAMEHELPER2_NATIVE_FPS_LIMIT");
+            // Launcher pacing controls the tick, never the adaptive present cap.
+            var tickLimit = NativeGpuFramePacing.ResolveFrameLimit(Environment.GetEnvironmentVariable("GAMEHELPER2_NATIVE_FPS_LIMIT"), 60);
+            var pacing = this.useNativeGpu ? new NativeGpuFramePacing() : null;
+            Action render = this.Render;
             var currentTimeSec = 0f;
             var clearColor = new Color4(0.0f);
             var delayMs = 0f;
@@ -554,7 +568,6 @@
                 {
                     if (!this.nativeGpuDisconnectedLogged)
                     {
-                        NativeGpuProbe.PrepareReconnect(this.inputhandler, this.renderer);
                         LogRenderer("native GPU helper connection lost; waiting for authenticated reconnect");
                         this.nativeGpuDisconnectedLogged = true;
                     }
@@ -581,12 +594,15 @@
                 }
                 var wantsMouse = this.inputhandler.Update(this.nativeGpuStarted);
                 if (!this.nativeGpuStarted) Utils.SetOverlayClickable(this.window.Handle, wantsMouse);
-                this.renderer.Update(currentTimeSec, () => { Render(); });
+                this.renderer.Update(currentTimeSec, render);
                 if (this.nativeGpuStarted)
                 {
                     NativeGpuProbe.SetInteractive(wantsMouse);
                     NativeGpuProbe.SetKeyboardCapture(this.inputhandler.WantsKeyboardCapture());
-                    NativeGpuProbe.Present(ImGui.GetDrawData(), this.renderer);
+                    if (pacing!.ShouldPresent(NativeGpuProbe.WindowState, this, NativeGpuProbe.NeedsPresent))
+                        NativeGpuProbe.Present(ImGui.GetDrawData(), this.renderer);
+                    else
+                        NativeGpuProbe.SkipPresent(this.renderer);
                 }
                 else
                 {
@@ -596,9 +612,8 @@
                 }
                 if (this.nativeGpuStarted)
                 {
-                    var nativeGpuFrameLimit = NativeGpuFramePacing.ResolveFrameLimit(nativeGpuFrameLimitValue, this.FPSLimit);
                     sleepTimeMs = NativeGpuFramePacing.RemainingSleepMilliseconds(
-                        nativeGpuFrameLimit,
+                        tickLimit,
                         stopwatch.ElapsedTicks * 1000.0 / Stopwatch.Frequency);
                     if (sleepTimeMs > 0)
                     {

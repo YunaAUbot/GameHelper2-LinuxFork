@@ -11,9 +11,11 @@
         private readonly List<PreloadInfo> preloads = new(1000);
         private List<string> keysCache = new(1000);
         private bool isCacheValid = true;
+        public long Revision { get; private set; }
 
         public void Remove(string key)
         {
+            this.Revision++;
             var cache = this.GetUpToDateCache();
             if (this.indexes.Remove(key, out var i))
             {
@@ -29,10 +31,12 @@
 
         public void Add(string key, PreloadInfo value, int index)
         {
+            this.Revision++;
             if (index >= this.preloads.Count)
             {
                 this.preloads.Add(value);
                 this.indexes.Add(key, this.preloads.Count - 1);
+                this.isCacheValid = false;
                 return;
             }
 
@@ -54,6 +58,7 @@
                 if (i == index)
                 {
                     this.preloads[i] = value;
+                    this.Revision++;
                     return;
                 }
 
@@ -79,6 +84,7 @@
         public void Clear()
         {
             this.preloads.Clear();
+            this.Revision++;
             this.indexes.Clear();
             this.keysCache.Clear();
             this.isCacheValid = true;
@@ -121,6 +127,7 @@
             if (!this.isCacheValid)
             {
                 this.keysCache = this.indexes.OrderBy(index => index.Value).Select(selector => selector.Key).ToList();
+                this.isCacheValid = true;
             }
 
             return this.keysCache;

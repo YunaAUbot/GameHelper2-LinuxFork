@@ -33,10 +33,12 @@ if [[ "${PROTON_SPAWN_DETACHED_HELPER:-0}" == "1" ]]; then
 import os
 import subprocess
 script = r'''
-trap 'rm -rf "$PROTON_FAKE_PROC_ROOT/$$"; rm -f "$PROTON_FAKE_HEARTBEAT_DIR/gamehelper2-gpu-overlay-$$.alive"; exit 0' TERM INT EXIT
+trap 'rm -rf "$PROTON_FAKE_PROC_ROOT/$$"; exit 0' TERM INT EXIT
 mkdir -p "$PROTON_FAKE_PROC_ROOT/$$"
-printf 'GameHelper.exe\\0' > "$PROTON_FAKE_PROC_ROOT/$$/cmdline"
-printf '%s' "$EPOCHREALTIME" > "$PROTON_FAKE_HEARTBEAT_DIR/gamehelper2-gpu-overlay-$$.alive"
+printf 'GameHelper.exe\0' > "$PROTON_FAKE_PROC_ROOT/$$/cmdline"
+printf '%s\0' "GAMEHELPER2_OVERLAY_OWNER_PID=$GAMEHELPER2_OVERLAY_OWNER_PID" \
+  "GAMEHELPER2_OVERLAY_HEARTBEAT=$GAMEHELPER2_OVERLAY_HEARTBEAT" > "$PROTON_FAKE_PROC_ROOT/$$/environ"
+printf '%s 0 0 0 800 600\n' "$(( ${EPOCHREALTIME/./} / 1000 ))" > "$GAMEHELPER2_OVERLAY_HEARTBEAT"
 printf '%s\n' "$$" > "$PROTON_CHILD_PID_FILE"
 while :; do sleep 1; done
 '''
@@ -74,6 +76,9 @@ cleanup() {
   if [[ -n "${FIXTURE:-}" && -s "$FIXTURE/proton-pid" ]]; then
     proton_group="$(cat "$FIXTURE/proton-pid")"
     kill -KILL -- "-$proton_group" 2>/dev/null || true
+  fi
+  if [[ -n "${FIXTURE:-}" && -s "$FIXTURE/proton-child-pid" ]]; then
+    kill -TERM "$(cat "$FIXTURE/proton-child-pid")" 2>/dev/null || true
   fi
   [[ -n "${FIXTURE:-}" ]] && rm -rf "$FIXTURE"
 }
@@ -301,8 +306,8 @@ done
 
 printf 'PASS: follows a manually-started PoE2 and stops helper on game exit\n'
 
-# A transient process-list gap during Steam/Proton startup or process handoff
-# must not tear down a healthy helper. Only sustained absence is game exit.
+# Debounce a transient gap in the original game process, but don't let a
+# replacement game process keep the old helper and its session lock alive.
 rm -rf "$FIXTURE"
 FIXTURE=""
 make_fixture
@@ -321,10 +326,18 @@ mv "$FIXTURE/proc/4343" "$FIXTURE/proc/4343.hidden"
 sleep 0.07
 mv "$FIXTURE/proc/4343.hidden" "$FIXTURE/proc/4343"
 kill -0 "$LAUNCHER_PID" 2>/dev/null || fail "single PoE2 process gap stopped helper"
+mkdir -p "$FIXTURE/proc/4344"
+cp "$FIXTURE/proc/4343/"{cmdline,environ} "$FIXTURE/proc/4344/"
 rm -rf "$FIXTURE/proc/4343"
+for _ in {1..100}; do
+  ! kill -0 "$LAUNCHER_PID" 2>/dev/null && break
+  sleep 0.02
+done
+! kill -0 "$LAUNCHER_PID" 2>/dev/null || fail "replacement PoE2 process kept the old helper alive"
 wait "$LAUNCHER_PID"
 LAUNCHER_PID=""
-printf 'PASS: tolerates a transient PoE2 process-identity gap\n'
+flock -n "$GH2_LOCK_FILE" true || fail "replacement PoE2 process kept the session lock held"
+printf 'PASS: tolerates a transient gap and releases the lock on PoE2 restart\n'
 
 # Proton runinprefix may return after handing GameHelper.exe to the existing
 # Wine server. The launcher must follow the PID-bound heartbeat rather than
@@ -341,7 +354,7 @@ GAMEHELPER2_EXE="$FIXTURE/GameHelper.exe" STEAM_ROOT="$FIXTURE/steam" \
 POE2_LIBRARY="$FIXTURE/library" PROTON="$FIXTURE/proton" \
 PROTON_CALLS="$FIXTURE/proton-calls" PROTON_PID_FILE="$FIXTURE/proton-pid" \
 PROTON_CHILD_PID_FILE="$FIXTURE/proton-child-pid" \
-PROTON_FAKE_PROC_ROOT="$FIXTURE/helper-proc" PROTON_FAKE_HEARTBEAT_DIR="$FIXTURE/heartbeats" \
+PROTON_FAKE_PROC_ROOT="$FIXTURE/helper-proc" \
 PROTON_SPAWN_DETACHED_HELPER=1 \
   "$LAUNCHER" >"$FIXTURE/launcher-output" 2>&1 &
 LAUNCHER_PID=$!

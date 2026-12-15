@@ -1,6 +1,7 @@
 namespace PlayerBuffBar
 {
     using System;
+    using System.Collections.Concurrent;
     using System.Collections.Generic;
     using System.IO;
     using System.Linq;
@@ -15,10 +16,9 @@ namespace PlayerBuffBar
 
         private readonly Dictionary<string, (IntPtr Ptr, int W, int H)> textures = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> pendingDownloads = new(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<string> failedDownloads = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, byte> failedDownloads = new(StringComparer.OrdinalIgnoreCase);
         private readonly object sync = new();
 
-        private static readonly string[] TextureExtensions = { ".webp", ".png" };
         private string iconsDirectory = string.Empty;
         private string pluginDirectory = string.Empty;
         private BuffIconCatalog.IconMapData iconMap;
@@ -49,11 +49,7 @@ namespace PlayerBuffBar
 
         public string LastLogLine => this.lastLogLine;
 
-        public int CachedIconCount => Directory.Exists(this.iconsDirectory)
-            ? Directory.EnumerateFiles(this.iconsDirectory).Count(path =>
-                path.EndsWith(".webp", StringComparison.OrdinalIgnoreCase) ||
-                path.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
-            : 0;
+        public int CachedIconCount { get; private set; }
 
         public void RequestDownloads(IEnumerable<string> watchIds, bool force = false)
         {
@@ -78,22 +74,9 @@ namespace PlayerBuffBar
 
         public bool TryGetTexture(string watchId, out IntPtr ptr, out int w, out int h)
         {
-            foreach (var extension in TextureExtensions)
-            {
-                var cacheName = BuffIconCatalog.BuildCacheFileName(watchId, extension);
-                if (this.textures.TryGetValue(cacheName, out var tex) && tex.Ptr != IntPtr.Zero)
-                {
-                    ptr = tex.Ptr;
-                    w = tex.W;
-                    h = tex.H;
-                    return true;
-                }
-            }
-
-            ptr = IntPtr.Zero;
-            w = 0;
-            h = 0;
-            return false;
+            var found = this.textures.TryGetValue(BuffIconCatalog.CacheKey(watchId), out var tex);
+            (ptr, w, h) = tex;
+            return found;
         }
 
         public void PollReload()
@@ -117,7 +100,7 @@ namespace PlayerBuffBar
 
             if (force)
             {
-                this.failedDownloads.Remove(cacheFile);
+                this.failedDownloads.TryRemove(cacheFile, out _);
                 TryDelete(localPath);
                 TryDelete(legacyPng);
             }
@@ -126,7 +109,7 @@ namespace PlayerBuffBar
                 return;
             }
 
-            if (!force && this.failedDownloads.Contains(cacheFile))
+            if (!force && this.failedDownloads.ContainsKey(cacheFile))
             {
                 return;
             }
@@ -156,7 +139,7 @@ namespace PlayerBuffBar
                     if (!BuffIconCatalog.TryResolvePageSlug(watchId, this.iconMap.PageSlugs, out var pageSlug))
                     {
                         this.Log($"SKIP {watchId}: no poe2db page mapping");
-                        this.failedDownloads.Add(cacheFile);
+                        this.failedDownloads.TryAdd(cacheFile, 0);
                         return;
                     }
 
@@ -165,7 +148,7 @@ namespace PlayerBuffBar
                     if (!pageResponse.IsSuccessStatusCode)
                     {
                         this.Log($"FAIL {watchId}: page HTTP {(int)pageResponse.StatusCode} ({pageSlug})");
-                        this.failedDownloads.Add(cacheFile);
+                        this.failedDownloads.TryAdd(cacheFile, 0);
                         return;
                     }
 
@@ -173,7 +156,7 @@ namespace PlayerBuffBar
                     if (!BuffIconCatalog.TryParseBuffIconPath(html, out var parsed))
                     {
                         this.Log($"FAIL {watchId}: no icon on poe2db ({pageSlug})");
-                        this.failedDownloads.Add(cacheFile);
+                        this.failedDownloads.TryAdd(cacheFile, 0);
                         return;
                     }
 
@@ -185,7 +168,7 @@ namespace PlayerBuffBar
                 if (!imageResponse.IsSuccessStatusCode)
                 {
                     this.Log($"FAIL {watchId}: CDN HTTP {(int)imageResponse.StatusCode} ({relativeIconPath})");
-                    this.failedDownloads.Add(cacheFile);
+                    this.failedDownloads.TryAdd(cacheFile, 0);
                     return;
                 }
 
@@ -193,19 +176,19 @@ namespace PlayerBuffBar
                 if (!BuffIconCatalog.IsSupportedImage(bytes))
                 {
                     this.Log($"FAIL {watchId}: invalid image bytes ({relativeIconPath})");
-                    this.failedDownloads.Add(cacheFile);
+                    this.failedDownloads.TryAdd(cacheFile, 0);
                     return;
                 }
 
                 await File.WriteAllBytesAsync(localPath, bytes).ConfigureAwait(false);
                 this.Log($"OK {watchId}: {relativeIconPath}");
-                this.failedDownloads.Remove(cacheFile);
+                this.failedDownloads.TryRemove(cacheFile, out _);
                 Interlocked.Exchange(ref this.reloadRequested, 1);
             }
             catch (Exception ex)
             {
                 this.Log($"FAIL {watchId}: {ex.Message}");
-                this.failedDownloads.Add(cacheFile);
+                this.failedDownloads.TryAdd(cacheFile, 0);
             }
             finally
             {
@@ -219,6 +202,7 @@ namespace PlayerBuffBar
         private void ReloadTexturesInternal()
         {
             this.textures.Clear();
+            this.CachedIconCount = 0;
             if (!Directory.Exists(this.iconsDirectory))
             {
                 return;
@@ -232,11 +216,14 @@ namespace PlayerBuffBar
                     continue;
                 }
 
-                var fileName = Path.GetFileName(pathname);
+                this.CachedIconCount++;
+                var key = Path.GetFileNameWithoutExtension(pathname);
+                // Keep the original WebP-before-legacy-PNG preference regardless of enumeration order.
+                if (pathname.EndsWith(".png", StringComparison.OrdinalIgnoreCase) && this.textures.ContainsKey(key)) continue;
                 Core.Overlay.AddOrGetImagePointer(pathname, false, out var handle, out var w, out var h);
                 if (handle != IntPtr.Zero)
                 {
-                    this.textures[fileName] = (handle, (int)w, (int)h);
+                    this.textures[key] = (handle, (int)w, (int)h);
                 }
             }
         }

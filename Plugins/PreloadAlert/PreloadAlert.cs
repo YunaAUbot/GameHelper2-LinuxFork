@@ -22,8 +22,20 @@ namespace PreloadAlert
     /// <summary>
     ///     Displays important preload on the screen.
     /// </summary>
-    public sealed class PreloadAlert : PCore<PreloadSettings>
+    public sealed class PreloadAlert : PCore<PreloadSettings>, IDiagnosticProvider
     {
+        private IDisposable? subscription;
+        private long matchedRevision = -1;
+        public object GetDiagnostics() => new
+        {
+            rules = this.preloads.Count(),
+            matchCount = this.preloadFoundList.Count,
+            matches = this.preloadFoundList.Take(32).Select(info => info.DisplayName).ToArray(),
+            Core.CurrentAreaLoadedFiles.Ready,
+            Core.CurrentAreaLoadedFiles.FailedReads,
+            Core.CurrentAreaLoadedFiles.ScannedArea,
+            Core.CurrentAreaLoadedFiles.ScannedAtUtc,
+        };
         private const ImGuiColorEditFlags ColorEditFlags = ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.NoLabel;
 
         private List<PreloadInfo> preloadFoundList = new();
@@ -50,6 +62,9 @@ namespace PreloadAlert
         {
             this.preloads.Clear();
             this.preloadFoundList = new();
+            this.subscription?.Dispose();
+            this.subscription = null;
+            this.matchedRevision = -1;
             this.onPreloadUpdated?.Cancel();
             this.onPreloadUpdated = null;
         }
@@ -68,6 +83,7 @@ namespace PreloadAlert
             }
 
             this.preloads.Load(this.PreloadFileName);
+            this.subscription = Core.CurrentAreaLoadedFiles.Subscribe();
             this.onPreloadUpdated = CoroutineHandler.Start(this.OnPreloadsUpdated());
         }
 
@@ -103,6 +119,9 @@ namespace PreloadAlert
         /// </summary>
         public override void DrawUI()
         {
+            if (this.matchedRevision != this.preloads.Revision && Core.CurrentAreaLoadedFiles.Ready &&
+                Core.CurrentAreaLoadedFiles.ScannedArea == Core.States.InGameStateObject.CurrentAreaInstance.AreaHash)
+                this.Match(false);
             if (this.Settings.EnableHideUi && this.Settings.Locked &&
                 (!Core.Process.Foreground || Core.States.GameCurrentState != GameStateTypes.InGameState))
             {
@@ -387,38 +406,38 @@ namespace PreloadAlert
 
         private IEnumerator<Wait> OnPreloadsUpdated()
         {
-            Dictionary<PreloadInfo, byte> preloadFound = new();
-            var logFilePathname = Path.Join(this.DllDirectory, "preloads_found.log");
-            List<string> writeToFile = new();
             while (true)
             {
                 yield return new Wait(HybridEvents.PreloadsUpdated);
                 this.lastMapSpawnTimer.Restart();
-                preloadFound.Clear();
-                var areaInfo = $"{Core.States.AreaLoading.CurrentAreaName}, {Core.States.InGameStateObject.CurrentAreaInstance.AreaHash}";
-                var cache = this.preloads.GetUpToDateCache();
-                for (var i = 0; i < cache.Count; i++)
-                {
-                    var key = cache[i];
-                    if (Core.CurrentAreaLoadedFiles.PathNames.TryGetValue(key, out _))
-                    {
-                        var preloadInfo = this.preloads.Get(key);
-                        preloadInfo.Priority = i;
-                        preloadFound[preloadInfo] = 1;
-                        if (preloadInfo.LogToDisk)
-                        {
-                            writeToFile.Add($"{DateTime.Now}, {areaInfo}, {preloadInfo.DisplayName}");
-                        }
-                    }
-                }
+                this.Match(true);
+            }
+        }
 
-                this.preloadFoundList = preloadFound.Keys.Where(key => key.Enabled).OrderBy(data => data.Priority).ToList();
-                if (writeToFile.Count > 0)
+        private void Match(bool log)
+        {
+            this.matchedRevision = this.preloads.Revision;
+            List<string>? lines = null;
+            var found = new List<PreloadInfo>();
+            string? areaInfo = null;
+            var cache = this.preloads.GetUpToDateCache();
+            for (var i = 0; i < cache.Count; i++)
+            {
+                var key = cache[i];
+                if (!Core.CurrentAreaLoadedFiles.PathNames.ContainsKey(key)) continue;
+                var info = this.preloads.Get(key);
+                info.Priority = i;
+                if (info.Enabled) found.Add(info);
+                if (log && info.LogToDisk)
                 {
-                    File.AppendAllLines(logFilePathname, writeToFile);
-                    writeToFile.Clear();
+                    areaInfo ??= $"{Core.States.AreaLoading.CurrentAreaName}, {Core.CurrentAreaLoadedFiles.ScannedArea}";
+                    (lines ??= new()).Add($"{DateTime.Now}, {areaInfo}, {info.DisplayName}");
                 }
             }
+
+            this.preloadFoundList = found;
+            if (lines is not null)
+                File.AppendAllLines(Path.Join(this.DllDirectory, "preloads_found.log"), lines);
         }
     }
 }

@@ -4,19 +4,8 @@
 
 namespace WorldDrawing
 {
-    using System;
-    using System.Collections.Generic;
-    using System.Diagnostics;
     using System.IO;
-    using System.Numerics;
-    using Coroutine;
-    using GameHelper;
-    using GameHelper.CoroutineEvents;
     using GameHelper.Plugin;
-    using GameHelper.RemoteEnums;
-    using GameHelper.RemoteEnums.Entity;
-    using GameHelper.RemoteObjects.Components;
-    using GameHelper.Utils;
     using ImGuiNET;
     using Newtonsoft.Json;
 
@@ -24,63 +13,56 @@ namespace WorldDrawing
     /// <summary>
     /// <see cref="WorldDrawingCore"/> plugin.
     /// </summary>
-    public sealed class WorldDrawingCore : PCore<WorldDrawingSettings>
+    public sealed class WorldDrawingCore : PCore<WorldDrawingSettings>, IDiagnosticProvider
     {
+        private bool loadedConfiguration;
+
+        /// <inheritdoc/>
+        public object GetDiagnostics() => new
+        {
+            status = "not-implemented",
+            rendering = false,
+            configurationLoaded = this.loadedConfiguration,
+        };
+
         private string SettingPathname => Path.Join(this.DllDirectory, "config", "settings.txt");
-        private ActiveCoroutine onAreaChangeCoroutine;
 
         /// <inheritdoc/>
         public override void DrawSettings()
         {
+            ImGui.TextDisabled(this.PluginText.T("status.not_implemented", "WorldDrawing is not implemented. Enabling it does not draw anything."));
         }
 
         /// <inheritdoc/>
         public override void DrawUI()
         {
-            if (Core.States.InGameStateObject.GameUi.SkillTreeNodesUiElements.Count > 0)
-            {
-                return;
-            }
         }
 
         /// <inheritdoc/>
         public override void OnDisable()
         {
-            this.onAreaChangeCoroutine?.Cancel();
-            this.onAreaChangeCoroutine = null;
         }
 
         /// <inheritdoc/>
         public override void OnEnable(bool isGameOpened)
         {
+            this.loadedConfiguration = false;
             if (File.Exists(this.SettingPathname))
             {
                 var content = File.ReadAllText(this.SettingPathname);
-                this.Settings = JsonConvert.DeserializeObject<WorldDrawingSettings>(content);
+                var settings = JsonConvert.DeserializeObject<WorldDrawingSettings>(content);
+                this.loadedConfiguration = settings != null;
+                this.Settings = settings ?? new WorldDrawingSettings();
             }
-
-            this.onAreaChangeCoroutine = CoroutineHandler.Start(this.onAreaChange());
         }
 
         /// <inheritdoc/>
         public override void SaveSettings()
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(this.SettingPathname));
+            Directory.CreateDirectory(Path.GetDirectoryName(this.SettingPathname) ?? string.Empty);
             var settingsData = JsonConvert.SerializeObject(this.Settings, Formatting.Indented);
             File.WriteAllText(this.SettingPathname, settingsData);
         }
 
-        private IEnumerable<Wait> onAreaChange()
-        {
-            while (true)
-            {
-                yield return new Wait(RemoteEvents.AreaChanged);
-                this.ClearAll();
-            }
-        }
-
-        private void ClearAll()
-        {
-        }
     }
 }

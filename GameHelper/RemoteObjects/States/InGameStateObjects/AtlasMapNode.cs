@@ -6,7 +6,6 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
 {
     using System;
     using System.Collections.Generic;
-    using System.Collections.ObjectModel;
     using System.Linq;
     using GameHelper.RemoteObjects.UiElement;
     using GameHelper.Utils;
@@ -29,10 +28,10 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
             byte biomeId,
             byte rawStatus,
             AtlasMapNodeState state,
-            IReadOnlyList<string> contentNames,
-            IReadOnlyList<IntPtr> badgeAddresses,
-            IReadOnlyList<uint> contentTokens,
-            IReadOnlyList<uint> badgeContentIds,
+            List<string> contentNames,
+            List<IntPtr> badgeAddresses,
+            List<uint> contentTokens,
+            List<uint> badgeContentIds,
             IReadOnlyList<StdTuple2D<int>> connectedGridPositions,
             AtlasPlayerHideout? playerHideout)
         {
@@ -44,15 +43,29 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
             this.BiomeId = biomeId;
             this.RawStatus = rawStatus;
             this.State = state;
-            this.ContentNames = new ReadOnlyCollection<string>(new List<string>(contentNames));
-            this.BadgeAddresses = new ReadOnlyCollection<IntPtr>(new List<IntPtr>(badgeAddresses));
-            this.ContentTokens = new ReadOnlyCollection<uint>(new List<uint>(contentTokens));
-            this.BadgeContentIds = new ReadOnlyCollection<uint>(new List<uint>(badgeContentIds));
-            this.Badges = new ReadOnlyCollection<AtlasMapNodeBadge>(badgeContentIds
-                .Select(id => KnownBadges.GetValueOrDefault(id & 0xFFFFu)).OfType<AtlasMapNodeBadge>().ToList());
-            this.Effects = new ReadOnlyCollection<AtlasMapNodeEffect>(contentTokens
-                .Select(token => KnownEffects.GetValueOrDefault(token & 0xFFFFu)).OfType<AtlasMapNodeEffect>().ToList());
-            this.ConnectedGridPositions = new ReadOnlyCollection<StdTuple2D<int>>(new List<StdTuple2D<int>>(connectedGridPositions));
+            // ReadAtlasMapNode transfers ownership of its freshly built lists. Adjacency is
+            // already a read-only view, shared by every snapshot with the same edge set.
+            this.ContentNames = contentNames.Count == 0 ? [] : contentNames.AsReadOnly();
+            this.BadgeAddresses = badgeAddresses.Count == 0 ? [] : badgeAddresses.AsReadOnly();
+            this.ContentTokens = contentTokens.Count == 0 ? [] : contentTokens.AsReadOnly();
+            this.BadgeContentIds = badgeContentIds.Count == 0 ? [] : badgeContentIds.AsReadOnly();
+            this.Badges = ResolveContent(badgeContentIds, KnownBadges);
+            this.Effects = ResolveContent(contentTokens, KnownEffects);
+            this.ConnectedGridPositions = connectedGridPositions;
+        }
+
+        private static IReadOnlyList<T> ResolveContent<T>(List<uint> ids, Dictionary<uint, T> known)
+        {
+            List<T>? result = null;
+            foreach (var id in ids)
+            {
+                if (known.TryGetValue(id & 0xFFFFu, out var item))
+                {
+                    (result ??= new List<T>(ids.Count)).Add(item);
+                }
+            }
+
+            return result is null ? [] : result.AsReadOnly();
         }
 
         /// <summary>
@@ -318,6 +331,11 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
         /// <returns>the merged display names, badge-titles-then-token-effects, with duplicates removed.</returns>
         public IReadOnlyList<string> GetContentDisplayNames(bool includeUnmapped = true)
         {
+            if (this.BadgeContentIds.Count == 0 && this.ContentTokens.Count == 0)
+            {
+                return [];
+            }
+
             var result = new List<string>();
             foreach (var id in this.BadgeContentIds)
             {
@@ -342,14 +360,20 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
                 }
             }
 
-            var deliriousTokens = new List<uint>();
-            var deliriousPercent = 0u;
+            List<uint>? deliriousTokens = null;
+            uint? deliriousPercent = null;
             foreach (var token in this.ContentTokens)
             {
                 if (IsDeliriousToken(token))
                 {
-                    deliriousTokens.Add(token);
-                    deliriousPercent = Math.Max(deliriousPercent, GetDeliriousPercent(token));
+                    if (includeUnmapped)
+                    {
+                        (deliriousTokens ??= []).Add(token);
+                    }
+                    else
+                    {
+                        deliriousPercent = Math.Max(deliriousPercent ?? 0u, GetDeliriousPercent(token));
+                    }
                     continue;
                 }
 
@@ -374,25 +398,22 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
                 }
             }
 
-            if (deliriousTokens.Count > 0)
+            if (deliriousTokens != null)
             {
-                if (includeUnmapped)
+                foreach (var token in deliriousTokens)
                 {
-                    foreach (var token in deliriousTokens)
+                    var percent = GetDeliriousPercent(token);
+                    var name = percent > 0 ? $"{percent}% Delirious" : "Delirious";
+                    var debugName = $"{name} [0x{token:X8}]";
+                    if (!result.Contains(debugName))
                     {
-                        var percent = GetDeliriousPercent(token);
-                        var name = percent > 0 ? $"{percent}% Delirious" : "Delirious";
-                        var debugName = $"{name} [0x{token:X8}]";
-                        if (!result.Contains(debugName))
-                        {
-                            result.Add(debugName);
-                        }
+                        result.Add(debugName);
                     }
                 }
-                else
-                {
-                    result.Add(deliriousPercent > 0 ? $"{deliriousPercent}% Delirious" : "Delirious");
-                }
+            }
+            else if (deliriousPercent.HasValue)
+            {
+                result.Add(deliriousPercent > 0 ? $"{deliriousPercent}% Delirious" : "Delirious");
             }
 
             return result;

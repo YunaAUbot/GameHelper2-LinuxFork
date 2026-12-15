@@ -5,27 +5,47 @@
 namespace RitualWispAlert
 {
     using System;
+    using System.Collections.Generic;
     using System.IO;
     using System.Numerics;
     using GameHelper;
     using GameHelper.Plugin;
     using GameHelper.RemoteEnums;
     using GameHelper.RemoteObjects.Components;
-    using GameHelper.RemoteObjects.States;
     using GameHelper.RemoteObjects.States.InGameStateObjects;
     using GameHelper.Utils;
-    using GameOffsets.Natives;
+    using GameOffsets.Objects.States.InGameState;
     using ImGuiNET;
     using Newtonsoft.Json;
     using Newtonsoft.Json.Linq;
 
     /// <summary>Draws the effective range around active Ritual wisps.</summary>
-    public sealed class RitualWispAlertCore : PCore<RitualWispAlertSettings>
+    public sealed class RitualWispAlertCore : PCore<RitualWispAlertSettings>, IDiagnosticProvider
     {
+        private readonly List<EntityNodeKey> candidates = new();
+        private string? candidateArea;
+        private long nextScanMs;
+        private int visibleWisps;
+        private int drawnSegments;
+        private int? nearestDistance;
+        private string status = "not-drawn";
+
+        /// <inheritdoc/>
+        public object GetDiagnostics() => new
+        {
+            status = this.status,
+            candidates = this.candidates.Count,
+            liveWisps = this.visibleWisps,
+            nearestGridDistance = this.nearestDistance,
+            drawnSegments = this.drawnSegments,
+        };
+
         private const string WispMetadataPath = "Metadata/Monsters/LeagueRitual/RitualWispDaemon";
         private const int CircleSegments = 36;
         private const float GridUnitsPerMeter = 10f;
         private const float WorldUnitsPerGridUnit = 250f / 23f;
+
+        private static readonly Vector2[] CircleDirections = CreateCircleDirections();
 
         private string SettingsPath => Path.Join(this.DllDirectory, "config", "settings.txt");
 
@@ -86,6 +106,14 @@ namespace RitualWispAlert
         /// <inheritdoc/>
         public override void OnDisable()
         {
+            this.ResetCandidates();
+        }
+
+        private void ResetCandidates()
+        {
+            this.candidates.Clear();
+            this.candidateArea = null;
+            this.nextScanMs = 0;
         }
 
         /// <inheritdoc/>
@@ -119,39 +147,71 @@ namespace RitualWispAlert
         /// <inheritdoc/>
         public override void DrawUI()
         {
-            if (!this.Settings.EnableOverlay ||
-                Core.States.GameCurrentState is not (GameStateTypes.InGameState or GameStateTypes.EscapeState)) return;
+            this.visibleWisps = this.drawnSegments = 0;
+            this.nearestDistance = null;
+            var state = Core.States.GameCurrentState;
+            if (!this.Settings.EnableOverlay || state is not (GameStateTypes.InGameState or GameStateTypes.EscapeState))
+            {
+                this.ResetCandidates();
+                this.status = this.Settings.EnableOverlay ? "outside-game" : "overlay-disabled";
+                return;
+            }
 
             if (this.Settings.HideWhenGameUnfocusedOrPaused &&
-                (!Core.Process.Foreground || Core.States.GameCurrentState != GameStateTypes.InGameState)) return;
+                (!Core.Process.Foreground || state != GameStateTypes.InGameState))
+            {
+                this.status = "background-or-paused";
+                return;
+            }
 
             var inGameState = Core.States.InGameStateObject;
-            var areaInstance = inGameState.CurrentAreaInstance;
-            var player = areaInstance.Player;
-            var worldInstance = inGameState.CurrentWorldInstance;
-            if (player == null || worldInstance == null) return;
+            var area = inGameState.CurrentAreaInstance;
+            var player = area.Player;
+            if (!player.IsValid || !player.TryGetComponent<Render>(out _))
+            {
+                this.status = "player-unavailable";
+                return;
+            }
+
+            var now = Environment.TickCount64;
+            if (this.candidateArea != area.AreaHash || now >= this.nextScanMs)
+            {
+                this.candidates.Clear();
+                this.candidateArea = area.AreaHash;
+                this.nextScanMs = now + 100;
+                foreach (var pair in area.AwakeEntities)
+                {
+                    if (pair.Value.IsValid && pair.Value.Path.Contains(WispMetadataPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        this.candidates.Add(pair.Key);
+                    }
+                }
+            }
+
+            this.status = "tracking";
+            if (this.candidates.Count == 0) return;
 
             var drawList = ImGui.GetBackgroundDrawList();
-            foreach (var pair in areaInstance.AwakeEntities)
+            var radiusGrid = this.Settings.RadiusMeters * GridUnitsPerMeter;
+            foreach (var key in this.candidates)
             {
-                var entity = pair.Value;
-                if (!entity.IsValid ||
-                    entity.Path?.Contains(WispMetadataPath, StringComparison.OrdinalIgnoreCase) != true ||
+                if (!area.AwakeEntities.TryGetValue(key, out var entity) || !entity.IsValid ||
+                    !entity.Path.Contains(WispMetadataPath, StringComparison.OrdinalIgnoreCase) ||
                     !entity.TryGetComponent<Render>(out var render)) continue;
 
-                var radiusGrid = this.Settings.RadiusMeters * GridUnitsPerMeter;
-                var circleColor = player.DistanceFrom(entity) <= radiusGrid
-                    ? this.Settings.InsideColor
-                    : this.Settings.OutsideColor;
-                var worldPosition = render.WorldPosition;
-                var center = new Vector3(
-                    worldPosition.X + this.Settings.OffsetX,
-                    worldPosition.Y + this.Settings.OffsetY,
-                    worldPosition.Z + this.Settings.OffsetZ);
+                this.visibleWisps++;
+                var distance = player.DistanceFrom(entity);
+                if (this.nearestDistance == null || distance < this.nearestDistance)
+                {
+                    this.nearestDistance = distance;
+                }
 
-                DrawCircle(
+                var circleColor = distance <= radiusGrid ? this.Settings.InsideColor : this.Settings.OutsideColor;
+                var worldPosition = render.WorldPosition;
+                var center = new Vector2(worldPosition.X + this.Settings.OffsetX, worldPosition.Y + this.Settings.OffsetY);
+                this.drawnSegments += DrawCircle(
                     drawList,
-                    inGameState,
+                    inGameState.CurrentWorldInstance,
                     center,
                     render.TerrainHeight + this.Settings.OffsetZ,
                     radiusGrid * WorldUnitsPerGridUnit,
@@ -160,46 +220,53 @@ namespace RitualWispAlert
             }
         }
 
-        private static void DrawCircle(
+        private static Vector2[] CreateCircleDirections()
+        {
+            var directions = new Vector2[CircleSegments];
+            for (var index = 0; index < directions.Length; index++)
+            {
+                var angle = index * 2f * MathF.PI / CircleSegments;
+                directions[index] = new Vector2(MathF.Cos(angle), MathF.Sin(angle));
+            }
+
+            return directions;
+        }
+
+        private static int DrawCircle(
             ImDrawListPtr drawList,
-            InGameState inGameState,
-            Vector3 center,
+            WorldData worldInstance,
+            Vector2 center,
             float terrainHeight,
             float radius,
             uint color,
             float thickness)
         {
-            var worldInstance = inGameState.CurrentWorldInstance;
-            if (worldInstance == null) return;
-
-            var points = new Vector2[CircleSegments];
-            var validPoints = 0;
-            for (var index = 0; index < CircleSegments; index++)
+            var window = Core.Process.WindowArea;
+            var drawn = 0;
+            var firstValid = worldInstance.TryWorldToScreen(center + radius * CircleDirections[0], terrainHeight, out var first);
+            var previousValid = firstValid;
+            var start = first;
+            for (var index = 1; index <= CircleSegments; index++)
             {
-                var angle = index * 2f * MathF.PI / CircleSegments;
-                var screenPosition = worldInstance.WorldToScreen(
-                    new StdTuple3D<float>
-                    {
-                        X = center.X + (radius * MathF.Cos(angle)),
-                        Y = center.Y + (radius * MathF.Sin(angle)),
-                        Z = terrainHeight,
-                    },
-                    terrainHeight);
-                if (screenPosition != Vector2.Zero)
-                {
-                    points[validPoints++] = screenPosition;
-                }
-            }
-
-            for (var index = 0; index < validPoints; index++)
-            {
-                var start = points[index];
-                var end = points[(index + 1) % validPoints];
-                if (Vector2.Distance(start, end) < 500f)
+                var end = first;
+                var valid = index == CircleSegments
+                    ? firstValid
+                    : worldInstance.TryWorldToScreen(center + radius * CircleDirections[index], terrainHeight, out end);
+                // Only join adjacent projected vertices, never bridge a gap behind the camera.
+                if (previousValid && valid &&
+                    MathF.Max(start.X, end.X) >= -thickness && MathF.Min(start.X, end.X) <= window.Width + thickness &&
+                    MathF.Max(start.Y, end.Y) >= -thickness && MathF.Min(start.Y, end.Y) <= window.Height + thickness &&
+                    Vector2.DistanceSquared(start, end) < 500f * 500f)
                 {
                     drawList.AddLine(start, end, color, thickness);
+                    drawn++;
                 }
+
+                previousValid = valid;
+                start = end;
             }
+
+            return drawn;
         }
     }
 }

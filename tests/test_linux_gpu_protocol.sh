@@ -28,7 +28,7 @@ rm -f /tmp/gamehelper2-gpu-input.log
 # must not be silently promoted to unlimited operation.
 for invalid_duration in invalid nan inf -1; do
   set +e
-  "$BINARY" 0 0 800 600 "$invalid_duration" "$HEARTBEAT" "$PORT" "$TOKEN" >/dev/null 2>&1
+  "$BINARY" 0 0 800 600 "$invalid_duration" "$HEARTBEAT" "$PORT" "$TOKEN" 0 >/dev/null 2>&1
   status=$?
   set -e
   [[ $status -eq 2 ]] || {
@@ -44,11 +44,11 @@ xvfb-run -a -s '-screen 0 1280x720x24 +extension GLX +render -noreset' bash -c '
   helper=$1 heartbeat=$2 port=$3 token=$4
   # Duration 0 is the production no-hard-expiry mode. The authenticated
   # shutdown frame and owner heartbeat still bound orphan lifetime.
-  "$helper" 0 0 800 600 0 "$heartbeat" "$port" "$token" \
+  "$helper" 0 0 800 600 0 "$heartbeat" "$port" "$token" 0 \
     >/tmp/gamehelper2-gpu-protocol.stdout 2>/tmp/gamehelper2-gpu-protocol.stderr &
   pid=$!
   trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" EXIT
-  python3 - "$port" "$token" "$pid" <<"PY"
+  python3 - "$port" "$token" "$pid" "$heartbeat" <<"PY"
 import math
 import os
 import socket
@@ -59,6 +59,7 @@ import time
 port = int(sys.argv[1])
 token = bytes.fromhex(sys.argv[2])
 pid = int(sys.argv[3])
+heartbeat = sys.argv[4]
 AUTH = 0x31485541
 READY = 0x31594452
 FONT = 0x31415445
@@ -73,6 +74,8 @@ SHUTDOWN = 0x31545845
 def connect_retry():
     deadline = time.time() + 5
     while True:
+        with open(heartbeat, "w", encoding="utf-8") as stream:
+            stream.write(f"{time.time_ns() // 1_000_000} 0 0 0 800 600\n")
         try:
             return socket.create_connection(("127.0.0.1", port), 0.2)
         except OSError:

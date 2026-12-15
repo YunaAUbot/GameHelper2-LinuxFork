@@ -18,9 +18,26 @@
     using ImGuiNET;
     using Newtonsoft.Json;
 
-    public sealed partial class PlayerBuffBarCore : PCore<PlayerBuffBarSettings>
+    public sealed partial class PlayerBuffBarCore : PCore<PlayerBuffBarSettings>, IDiagnosticProvider
     {
         private readonly BuffIconLoader iconLoader = new();
+        private readonly Dictionary<string, string[]> watchPatterns = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, ActiveBuffInfo> activeByWatchId = new(StringComparer.OrdinalIgnoreCase);
+        private readonly List<BuffDisplayEntry> displayEntries = new();
+        private bool watchPatternsDirty = true;
+        private string visibility = "not-drawn";
+        private int drawnIcons;
+        private int fallbackIcons;
+
+        public object GetDiagnostics() => new
+        {
+            status = this.visibility,
+            watched = this.watchPatterns.Count,
+            matched = this.activeByWatchId.Count,
+            totemGroups = this.totemEntries.Count,
+            drawnIcons = this.drawnIcons,
+            fallbackIcons = this.fallbackIcons,
+        };
 
         private string SettingsPath => Path.Join(this.DllDirectory, "config", "settings.txt");
         private readonly string[] watchlistBuffers = new string[PlayerBuffBarSettings.MaxBuffBars];
@@ -46,8 +63,9 @@
             var migrated = this.MigrateSettingsIfNeeded();
             Array.Clear(this.watchlistEditorDirtyPerBar);
             this.iconLoader.Initialize(this.DllDirectory);
-            this.iconsQueuedOnEnable = false;
-            this.QueueIconDownloads(force: false);
+            this.LoadSkillIcons();
+            this.iconsQueuedOnEnable = this.Settings.AutoDownloadWikiIcons;
+            if (this.iconsQueuedOnEnable) this.QueueIconDownloads(force: false);
             this.SyncAllWatchlistBuffersFromSettings();
             if (migrated)
             {
@@ -58,6 +76,14 @@
         public override void OnDisable()
         {
             this.iconsQueuedOnEnable = false;
+            this.watchPatterns.Clear();
+            this.activeByWatchId.Clear();
+            this.displayEntries.Clear();
+            this.skillEntries.Clear();
+            this.totemEntries.Clear();
+            this.totemNames.Clear();
+            this.requestedTotemIcons.Clear();
+            this.visibility = "disabled";
         }
 
         public override void SaveSettings()
@@ -193,6 +219,7 @@
         {
             var fieldWidth = ImGui.GetContentRegionAvail().X;
 
+            var wasWatched = bar.Enabled || bar.ShowPositionDummy;
             ImGui.Checkbox(this.PluginText.Label("settings.enable_this_bar", "Enable this bar", $"PlayerBuffBarEnable_{barIndex}"), ref bar.Enabled);
             ImGui.Checkbox(this.PluginText.Label("settings.show_totems", "Show Totems", $"PlayerBuffBarTotems_{barIndex}"), ref bar.ShowTotems);
             ImGui.Checkbox(this.PluginText.Label("settings.anchor_to_health_bar", "Anchor to health bar", $"PlayerBuffBarAnchor_{barIndex}"), ref bar.AnchorToHealthBar);
@@ -204,6 +231,8 @@
             {
                 bar.ShowPositionDummy = false;
             }
+
+            if (wasWatched != (bar.Enabled || bar.ShowPositionDummy)) this.watchPatternsDirty = true;
 
             ImGui.Text(this.PluginText.T("settings.icon_size", "Icon size"));
             ImGui.SetNextItemWidth(fieldWidth);
@@ -223,6 +252,7 @@
             ImGui.DragFloat2($"##buff_bar_{barIndex}_fixed_position", ref bar.FixedPosition, 1f, 0f, 4000f, "%.0f");
 
             ImGui.Separator();
+            this.DrawSkillSettings(barIndex, bar);
             ImGui.TextUnformatted(this.PluginText.T("section.watchlist", "Watchlist"));
             ImGui.TextWrapped(
                 this.PluginText.T("settings.watchlist_help", "One buff id substring per line. Not for charges/rage. Examples: puppet_master, refutation, archon_undeath."));
@@ -331,8 +361,12 @@
 
         public override void DrawUI()
         {
+            this.activeByWatchId.Clear();
+            this.totemEntries.Clear();
+            this.drawnIcons = this.fallbackIcons = 0;
             if (!this.Settings.ShowOverlay)
             {
+                this.visibility = "overlay-disabled";
                 return;
             }
 
@@ -341,6 +375,7 @@
             var gameState = Core.States.GameCurrentState;
             if (gameState is not (GameStateTypes.InGameState or GameStateTypes.EscapeState))
             {
+                this.visibility = "outside-game";
                 return;
             }
 
@@ -348,42 +383,51 @@
 
             if (gameState == GameStateTypes.EscapeState && !positioningDummyActive)
             {
+                this.visibility = "paused";
                 return;
             }
 
             if (this.Settings.HideWhenGameInBackground && !IsGameOrOverlayForeground())
             {
+                this.visibility = "background";
                 return;
             }
 
             var inGame = Core.States.InGameStateObject;
             var areaDetails = inGame.CurrentWorldInstance.AreaDetails;
-            if (this.Settings.HideInTownOrHideout && (areaDetails.IsTown || areaDetails.IsHideout) && !positioningDummyActive)
+            if (!positioningDummyActive && this.Settings.HideInTownOrHideout && (areaDetails.IsTown || areaDetails.IsHideout))
             {
+                this.visibility = "town-or-hideout";
                 return;
             }
 
-            if (inGame.GameUi.IsAnyLargePanelOpen && !positioningDummyActive)
+            if (!positioningDummyActive && inGame.GameUi.IsAnyLargePanelOpen)
             {
+                this.visibility = "panel";
                 return;
             }
 
-            if (WorldSpaceBarVisibility.ShouldHide(inGame.GameUi) && !positioningDummyActive)
+            if (!positioningDummyActive && WorldSpaceBarVisibility.ShouldHide(inGame.GameUi))
             {
+                this.visibility = "world-bars-hidden";
                 return;
             }
 
             var player = inGame.CurrentAreaInstance.Player;
             if (!player.IsValid || !player.TryGetComponent<Render>(out var render, true))
             {
+                this.visibility = "player-unavailable";
                 return;
             }
 
             var healthAnchor = this.ResolveHealthBarAnchor(render, inGame.CurrentWorldInstance);
             if (healthAnchor == null)
             {
+                this.visibility = "anchor-unavailable";
                 return;
             }
+
+            this.visibility = positioningDummyActive ? "preview" : "visible";
 
             if (this.Settings.AutoDownloadWikiIcons && !this.iconsQueuedOnEnable)
             {
@@ -391,21 +435,29 @@
                 this.iconsQueuedOnEnable = true;
             }
 
-            player.TryGetComponent<Buffs>(out var buffs, true);
-            player.TryGetComponent<Stats>(out var stats, true);
+            if (this.watchPatternsDirty) this.RebuildWatchPatterns();
+            if (this.watchPatterns.Count != 0 && player.TryGetComponent<Buffs>(out var buffs))
+            {
+                this.UpdateActiveBuffs(buffs);
+            }
 
-            var activeLookup = this.BuildActiveBuffLookup(buffs);
-            this.UpdateTotemEntries();
+            Stats? stats = null;
+            if (this.Settings.ShowCharges || this.Settings.ShowRage)
+            {
+                player.TryGetComponent<Stats>(out stats, true);
+            }
+
+            this.UpdateActorEntries();
 
             if (this.Settings.DisplayMode != BuffBarDisplayMode.Text)
             {
-                this.DrawIconHud(healthAnchor.Value, activeLookup, stats);
+                this.DrawIconHud(healthAnchor.Value, this.activeByWatchId, stats);
             }
 
             if (this.Settings.DisplayMode != BuffBarDisplayMode.Icons)
             {
                 var resourceLine = this.BuildResourceLine(stats);
-                this.DrawTextHud(healthAnchor.Value, resourceLine, activeLookup);
+                this.DrawTextHud(healthAnchor.Value, resourceLine, this.activeByWatchId);
             }
         }
 
@@ -528,6 +580,18 @@
             }
 
             this.Settings.EnsureBuffBarSlots();
+            if (this.Settings.SettingsVersion < 10)
+            {
+                var target = this.Settings.BuffBars.FirstOrDefault(b => b.Enabled) ?? this.Settings.BuffBars[0];
+                if (!this.Settings.BuffBars.Any(b => b.CooldownSkills.Contains(PlayerBuffBarSettings.ShroudId)))
+                {
+                    target.CooldownSkills.Add(PlayerBuffBarSettings.ShroudId);
+                }
+
+                this.Settings.SettingsVersion = 10;
+                migrated = true;
+            }
+
             this.EnsureWatchlistDefaults();
 
             return migrated;
@@ -582,14 +646,9 @@
 
         private Vector2? ResolveHealthBarAnchor(Render render, WorldData world)
         {
-            if (world.Address == IntPtr.Zero)
-            {
-                return null;
-            }
-
             var curPos = render.WorldPosition;
-            curPos.Z -= render.ModelBounds.Z;
-            return world.WorldToScreen(curPos, curPos.Z);
+            return world.TryWorldToScreen(new Vector2(curPos.X, curPos.Y), curPos.Z - render.ModelBounds.Z, out var screen)
+                ? screen : null;
         }
 
         private Vector2 ResolveBarTopLeft(Vector2 healthAnchor, bool anchorToHealthBar, Vector2 screenOffset, Vector2 fixedTopLeft, float rowWidth)
@@ -603,29 +662,10 @@
             return new Vector2(center.X - rowWidth * 0.5f, center.Y);
         }
 
-        private int GetResourceSlotCount()
-        {
-            var slots = 0;
-            if (this.Settings.ShowCharges)
-            {
-                slots += 3;
-            }
-
-            if (this.Settings.ShowRage)
-            {
-                slots += 1;
-            }
-
-            return slots;
-        }
-
         private void DrawIconHud(Vector2 healthAnchor, Dictionary<string, ActiveBuffInfo> activeLookup, Stats? stats)
         {
             var draw = GetHudDrawList();
-            var resourceRow = this.BuildChargeIconEntries(stats);
-            var resourceSlots = this.GetResourceSlotCount();
-
-            if (resourceSlots > 0)
+            if (this.Settings.ShowCharges || this.Settings.ShowRage)
             {
                 if (this.Settings.ResourceShowPositionDummy && !this.Settings.ResourceAnchorToHealthBar)
                 {
@@ -637,16 +677,20 @@
                         this.BuildResourcePreviewEntries(),
                         resourcePreview: true);
                 }
-                else if (resourceRow.Count > 0)
+                else if (stats != null)
                 {
-                    var rowWidth = this.GetRowWidth(resourceRow.Count, this.Settings.ResourceIconSize, this.Settings.ResourceIconSpacing);
-                    var topLeft = this.ResolveBarTopLeft(
-                        healthAnchor,
-                        this.Settings.ResourceAnchorToHealthBar,
-                        this.Settings.ResourceScreenOffset,
-                        this.Settings.ResourceFixedPosition,
-                        rowWidth);
-                    this.DrawIconRow(draw, resourceRow, topLeft, this.Settings.ResourceIconSize, this.Settings.ResourceIconSpacing, resourceOnly: true);
+                    var resourceRow = this.BuildChargeIconEntries(stats);
+                    if (resourceRow.Count > 0)
+                    {
+                        var rowWidth = this.GetRowWidth(resourceRow.Count, this.Settings.ResourceIconSize, this.Settings.ResourceIconSpacing);
+                        var topLeft = this.ResolveBarTopLeft(
+                            healthAnchor,
+                            this.Settings.ResourceAnchorToHealthBar,
+                            this.Settings.ResourceScreenOffset,
+                            this.Settings.ResourceFixedPosition,
+                            rowWidth);
+                        this.DrawIconRow(draw, resourceRow, topLeft, this.Settings.ResourceIconSize, this.Settings.ResourceIconSpacing, resourceOnly: true);
+                    }
                 }
             }
 
@@ -659,10 +703,8 @@
                     continue;
                 }
 
-                var entries = this.BuildDisplayEntriesForBar(bar.Watchlist, activeLookup);
-                if (bar.ShowTotems) entries.AddRange(this.totemEntries);
-                // BuildDisplayEntriesForBar already applies ShowInactiveWatchlist.
-                var buffRow = entries;
+                var buffRow = this.BuildDisplayEntriesForBar(bar, activeLookup, includeText: false);
+                if (bar.ShowTotems) buffRow.AddRange(this.totemEntries);
                 if (bar.ShowPositionDummy && !bar.AnchorToHealthBar)
                 {
                     this.DrawPositionDummy(
@@ -707,6 +749,10 @@
                 {
                     this.DrawResourceIconCell(draw, new Vector2(x, y), entry, iconSize);
                 }
+                else if (entry.Cooldown is { } cooldown)
+                {
+                    this.DrawSkillCell(draw, new Vector2(x, y), iconSize, entry.WatchId, cooldown);
+                }
                 else
                 {
                     this.DrawBuffIconCell(draw, new Vector2(x, y), entry, iconSize);
@@ -743,7 +789,6 @@
                     .Select(id => new BuffDisplayEntry
                     {
                         WatchId = id,
-                        Display = PrettyName(id),
                         IsActive = true,
                         Stacks = 6,
                         TimeLeft = 12f,
@@ -757,7 +802,6 @@
                 new()
                 {
                     WatchId = "fortify",
-                    Display = "Fortify",
                     IsActive = true,
                     Stacks = 6,
                     TimeLeft = 12f,
@@ -860,10 +904,12 @@
 
             if (this.iconLoader.TryGetTexture(entry.WatchId, out var ptr, out _, out _))
             {
+                this.drawnIcons++;
                 draw.AddImage(ptr, rectMin, rectMax, Vector2.Zero, Vector2.One, tint);
             }
             else
             {
+                this.fallbackIcons++;
                 var shortLabel = entry.WatchId switch
                 {
                     "power_charge" => "P",
@@ -927,10 +973,12 @@
 
             if (this.iconLoader.TryGetTexture(entry.WatchId, out var ptr, out _, out _))
             {
+                this.drawnIcons++;
                 draw.AddImage(ptr, rectMin, rectMax, Vector2.Zero, Vector2.One, tint);
             }
             else
             {
+                this.fallbackIcons++;
                 var fallback = entry.WatchId.Length >= 2 ? entry.WatchId[..2].ToUpperInvariant() : "?";
                 var textSize = ImGui.CalcTextSize(fallback);
                 draw.AddText(
@@ -992,14 +1040,9 @@
         private Vector4 GetBuffTextColor(float alpha) =>
             new(this.Settings.BuffTextColor.X, this.Settings.BuffTextColor.Y, this.Settings.BuffTextColor.Z, alpha);
 
-        private List<BuffDisplayEntry> BuildChargeIconEntries(Stats? stats)
+        private List<BuffDisplayEntry> BuildChargeIconEntries(Stats stats)
         {
             var row = new List<BuffDisplayEntry>();
-            if (stats == null)
-            {
-                return row;
-            }
-
             if (this.Settings.ShowCharges)
             {
                 this.AddResourceEntryIfVisible(row, "power_charge", GetStat(stats, GameStats.current_power_charges));
@@ -1064,7 +1107,7 @@
                     continue;
                 }
 
-                var entries = this.BuildDisplayEntriesForBar(bar.Watchlist, activeLookup);
+                var entries = this.BuildDisplayEntriesForBar(bar, activeLookup, includeText: true);
                 if (bar.ShowTotems) entries.AddRange(this.totemEntries);
                 if (entries.Count == 0)
                 {
@@ -1104,43 +1147,55 @@
             }
         }
 
-        private Dictionary<string, ActiveBuffInfo> BuildActiveBuffLookup(Buffs? buffs)
+        private void RebuildWatchPatterns()
         {
-            var activeByWatchId = new Dictionary<string, ActiveBuffInfo>(StringComparer.OrdinalIgnoreCase);
-            var watchIds = this.Settings.GetAllWatchIds().ToList();
-            if (buffs == null || watchIds.Count == 0)
+            this.watchPatterns.Clear();
+            foreach (var bar in this.Settings.BuffBars)
             {
-                return activeByWatchId;
-            }
-
-            foreach (var kv in buffs.StatusEffects)
-            {
-                foreach (var watchId in watchIds)
+                if (!bar.Enabled && !bar.ShowPositionDummy) continue;
+                foreach (var id in bar.Watchlist)
                 {
-                    if (!BuffIconCatalog.MatchesBuffKey(kv.Key, watchId))
+                    if (string.IsNullOrWhiteSpace(id) || BuffIconCatalog.IsReservedResourceWatchId(id)) continue;
+                    var watchId = id.Trim();
+                    if (!this.watchPatterns.ContainsKey(watchId))
                     {
-                        continue;
-                    }
-
-                    var info = this.ToActiveBuffInfo(watchId, kv.Key, kv.Value);
-                    if (!activeByWatchId.TryGetValue(watchId, out var existing) ||
-                        info.Stacks > existing.Stacks ||
-                        (info.Stacks == existing.Stacks && info.TimeLeft > existing.TimeLeft))
-                    {
-                        activeByWatchId[watchId] = info;
+                        this.watchPatterns.Add(watchId, BuffIconCatalog.CompileWatchPatterns(watchId));
                     }
                 }
             }
 
-            return activeByWatchId;
+            this.watchPatternsDirty = false;
+        }
+
+        private void UpdateActiveBuffs(Buffs buffs)
+        {
+            foreach (var kv in buffs.StatusEffects)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key)) continue;
+                foreach (var (watchId, patterns) in this.watchPatterns)
+                {
+                    if (!BuffIconCatalog.MatchesBuffKey(kv.Key, patterns)) continue;
+
+                    var info = ToActiveBuffInfo(kv.Value);
+                    if (!this.activeByWatchId.TryGetValue(watchId, out var existing) ||
+                        info.Stacks > existing.Stacks ||
+                        (info.Stacks == existing.Stacks && info.TimeLeft > existing.TimeLeft))
+                    {
+                        this.activeByWatchId[watchId] = info;
+                    }
+                }
+            }
         }
 
         private List<BuffDisplayEntry> BuildDisplayEntriesForBar(
-            IReadOnlyList<string> watchlist,
-            IReadOnlyDictionary<string, ActiveBuffInfo> activeByWatchId)
+            BuffBarSlotSettings bar,
+            Dictionary<string, ActiveBuffInfo> activeByWatchId,
+            bool includeText)
         {
-            var result = new List<BuffDisplayEntry>();
-            foreach (var watchId in watchlist)
+            // Each row is consumed synchronously before constructing the next one.
+            var result = this.displayEntries;
+            result.Clear();
+            foreach (var watchId in bar.Watchlist)
             {
                 if (string.IsNullOrWhiteSpace(watchId) || BuffIconCatalog.IsReservedResourceWatchId(watchId))
                 {
@@ -1154,7 +1209,7 @@
                     {
                         WatchId = trimmed,
                         IsActive = true,
-                        Display = this.FormatActiveLabel(trimmed, active),
+                        Display = includeText ? this.FormatActiveLabel(trimmed, active) : string.Empty,
                         Stacks = active.Stacks,
                         TimeLeft = active.TimeLeft,
                         HasDuration = active.HasDuration,
@@ -1167,16 +1222,21 @@
                     {
                         WatchId = trimmed,
                         IsActive = false,
-                        Display = this.FormatInactiveLabel(trimmed),
+                        Display = includeText ? this.FormatInactiveLabel(trimmed) : string.Empty,
                         ChargeCount = -1,
                     });
                 }
             }
 
+            foreach (var id in bar.CooldownSkills)
+            {
+                if (this.skillEntries.TryGetValue(id, out var skill)) result.Add(skill);
+            }
+
             return result;
         }
 
-        private ActiveBuffInfo ToActiveBuffInfo(string watchId, string rawKey, StatusEffectStruct effect)
+        private static ActiveBuffInfo ToActiveBuffInfo(StatusEffectStruct effect)
         {
             var stacks = Math.Max(0, (int)effect.Charges);
             var timeLeft = effect.TimeLeft;
@@ -1187,8 +1247,6 @@
 
             return new ActiveBuffInfo
             {
-                WatchId = watchId,
-                RawKey = rawKey,
                 Stacks = stacks,
                 TimeLeft = duration ?? 0f,
                 HasDuration = duration.HasValue,
@@ -1301,6 +1359,7 @@
 
         private void SyncAllWatchlistBuffersFromSettings()
         {
+            this.watchPatternsDirty = true;
             this.Settings.EnsureBuffBarSlots();
             for (var i = 0; i < PlayerBuffBarSettings.MaxBuffBars; i++)
             {
@@ -1369,6 +1428,7 @@
             }
 
             this.Settings.BuffBars[barIndex].Watchlist = this.ParseWatchlistBuffer(barIndex);
+            this.watchPatternsDirty = true;
             this.Settings.WatchlistUserConfigured = true;
         }
 
@@ -1473,8 +1533,11 @@
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
 
-        private sealed class BuffDisplayEntry
+        private struct BuffDisplayEntry
         {
+            public BuffDisplayEntry() { }
+
+            public Actor.SkillCooldown? Cooldown;
             public bool IsTotem;
             public string WatchId = string.Empty;
             public bool IsActive;
@@ -1487,8 +1550,6 @@
 
         private struct ActiveBuffInfo
         {
-            public string WatchId;
-            public string RawKey;
             public int Stacks;
             public float TimeLeft;
             public bool HasDuration;

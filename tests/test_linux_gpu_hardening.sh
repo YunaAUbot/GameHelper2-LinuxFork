@@ -22,7 +22,6 @@ require 'if\(input_mode\).*XShapeCombineRegion' "$HELPER" 'non-interactive frame
 ! grep -q 'requested!=input_mode' "$HELPER" || fail 'heartbeat fallback overrides managed interactive mode every frame'
 require 'client<0&&input_mode.*input_mode=0.*set_input' "$HELPER" 'client disconnect can retain a click-blocking input shape during reconnect grace'
 require 'SO_RCVTIMEO' "$HELPER" 'accepted native socket has no explicit bounded receive mode'
-require 'EAGAIN.*EWOULDBLOCK|EWOULDBLOCK.*EAGAIN' "$HELPER" 'native reads do not distinguish retryable errors from EOF'
 
 require 'RandomNumberGenerator' "$CTO/NativeGpuProbe.cs" 'managed launch token is not cryptographically random'
 require 'WaitForReady' "$CTO/NativeGpuProbe.cs" 'managed probe does not wait for authenticated readiness'

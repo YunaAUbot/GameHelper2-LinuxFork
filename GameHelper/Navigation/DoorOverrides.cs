@@ -1,4 +1,4 @@
-namespace Radar
+namespace GameHelper.Navigation
 {
     using System;
     using System.Collections.Generic;
@@ -15,12 +15,13 @@ namespace Radar
         /// to punch through wall-type doors on the terrain grid.
         /// </summary>
         /// <param name="areaInstance">The current area instance.</param>
+        /// <param name="excludeSupplies">Radar routes to supplies on the adjacent reachable floor.</param>
         /// <returns>
         /// A HashSet of (x, y) grid positions to treat as walkable,
         /// or null if no door entities exist in the area.
         /// </returns>
         public static HashSet<(int, int)>? BuildDoorOverrideMap(
-            AreaInstance areaInstance)
+            AreaInstance areaInstance, bool excludeSupplies = false)
         {
             HashSet<(int, int)>? overrides = null;
             const int doorRadius = 2; // 5x5 area
@@ -43,7 +44,7 @@ namespace Radar
 
                 // Supplies are blockage entities, but forcing their footprint walkable can
                 // isolate the path target from the nearest reachable terrain.
-                if (entity.EntitySubtype == EntitySubtypes.SuppliesChest)
+                if (excludeSupplies && entity.EntitySubtype == EntitySubtypes.SuppliesChest)
                 {
                     continue;
                 }

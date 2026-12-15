@@ -19,14 +19,21 @@ namespace GameHelper.Plugin
 
     internal record PluginWithName(string Name, IPCore Plugin, PluginAssemblyLoadContext Alc);
 
-    internal record PluginContainer(string Name, IPCore Plugin, PluginMetadata Metadata, PluginAssemblyLoadContext Alc);
+    internal record PluginContainer(string Name, IPCore Plugin, PluginMetadata Metadata, PluginAssemblyLoadContext Alc)
+    {
+        internal long FailureCount;
+        internal string? LastFailure;
+        internal DateTimeOffset? LastFailureAt;
+        internal DateTimeOffset? LastLoggedAt;
+        internal string? FailedPhase;
+    }
 
     /// <summary>
     ///     Finds, loads and unloads the plugins.
     /// </summary>
     internal static class PManager
     {
-        private const int MaxUnloadGcAttempts = 10;
+        private const int UnloadCollectionThreshold = 2;
         private static bool disableRendering = false;
         private static readonly Dictionary<string, PluginMetadata> PluginMetadataByName =
             new(StringComparer.OrdinalIgnoreCase);
@@ -35,6 +42,26 @@ namespace GameHelper.Plugin
         internal static readonly List<string> PluginNames = new();
 #endif
         internal static readonly List<PluginContainer> Plugins = new();
+        internal static PluginContainer[] LoadedSnapshot { get; private set; } = [];
+        private static PluginContainer[] updatePlugins = [];
+        private static long nextUnloadCheck;
+
+        private static void RecordFailure(PluginContainer plugin, string phase, Exception error)
+        {
+            var message = $"{phase}: {error.GetType().Name}: {error.Message}";
+            if (message.Length > 512) message = message[..512];
+            var now = DateTimeOffset.UtcNow;
+            if (message != plugin.LastFailure || plugin.LastLoggedAt is null ||
+                now - plugin.LastLoggedAt.Value >= TimeSpan.FromSeconds(5))
+            {
+                Console.WriteLine($"[PManager] {plugin.Name}: {message} (failures since load: {plugin.FailureCount + 1})");
+                plugin.LastLoggedAt = now;
+            }
+            plugin.FailedPhase = phase;
+            plugin.FailureCount++;
+            plugin.LastFailure = message;
+            plugin.LastFailureAt = now;
+        }
 
         /// <summary>
         ///     Initlizes the plugin manager by loading all the plugins and their Metadata.
@@ -62,9 +89,12 @@ namespace GameHelper.Plugin
             {
                 EnablePluginIfRequired(container);
             }
+            SavePluginMetadata();
             CoroutineHandler.Start(SavePluginSettingsCoroutine());
             CoroutineHandler.Start(SavePluginMetadataCoroutine());
             CoroutineHandler.Start(CollectUnloadedPluginAssembliesCoroutine());
+            Core.CoroutinesRegistrar.Add(CoroutineHandler.Start(
+                UpdatePlugins(), "[PManager] Update plugins"));
             Core.CoroutinesRegistrar.Add(CoroutineHandler.Start(
                 DrawPluginUiRenderCoroutine(), "[PManager] Draw Plugins UI"));
         }
@@ -120,6 +150,7 @@ namespace GameHelper.Plugin
             lock (Plugins)
             {
                 Plugins.Remove(target);
+                RefreshDispatchLists();
             }
 
             // F-075: actually unload the assembly via the collectible ALC tracked
@@ -283,6 +314,7 @@ namespace GameHelper.Plugin
                 }).ToList();
 
                 Plugins.AddRange(newContainers);
+                RefreshDispatchLists();
             }
 
             SavePluginMetadata();
@@ -290,9 +322,18 @@ namespace GameHelper.Plugin
 
         private static void EnablePluginIfRequired(PluginContainer container)
         {
-            if (container.Metadata.Enable)
+            if (!container.Metadata.Enable) return;
+            try
             {
                 container.Plugin.OnEnable(Core.Process.Address != IntPtr.Zero);
+                container.FailedPhase = null;
+            }
+            catch (Exception error)
+            {
+                container.Metadata.Enable = false;
+                RecordFailure(container, "enable", error);
+                try { container.Plugin.OnDisable(); }
+                catch (Exception cleanup) { RecordFailure(container, "enable cleanup", cleanup); }
             }
         }
 
@@ -326,21 +367,17 @@ namespace GameHelper.Plugin
                     }
 
                     container.Metadata.Enable = true;
-                    container.Plugin.OnEnable(Core.Process.Address != IntPtr.Zero);
+                    EnablePluginIfRequired(container);
                 }
                 else
                 {
                     DisablePlugin(container);
                 }
             }
-            catch
+            catch (Exception error)
             {
-                if (enabled)
-                {
-                    container.Metadata.Enable = false;
-                }
-
-                throw;
+                container.Metadata.Enable = false;
+                RecordFailure(container, enabled ? "enable" : "disable", error);
             }
             finally
             {
@@ -375,6 +412,7 @@ namespace GameHelper.Plugin
                 }
 
                 Plugins.Clear();
+                RefreshDispatchLists();
             }
 
             foreach (var container in oldPlugins)
@@ -410,15 +448,7 @@ namespace GameHelper.Plugin
 
             foreach (var container in newPlugins)
             {
-                try
-                {
-                    EnablePluginIfRequired(container);
-                }
-                catch (Exception ex)
-                {
-                    container.Metadata.Enable = false;
-                    Console.WriteLine($"[PManager.ReloadAllPlugins] {container.Name} threw on enable: {ex}");
-                }
+                EnablePluginIfRequired(container);
             }
 
 #if DEBUG
@@ -577,19 +607,11 @@ namespace GameHelper.Plugin
             while (true)
             {
                 yield return new Wait(GameHelperEvents.OnPostRender);
-                lock (PendingPluginUnloads)
-                {
-                    if (PendingPluginUnloads.Count == 0)
-                    {
-                        continue;
-                    }
-                }
+                if (PendingPluginUnloads.Count == 0 || Environment.TickCount64 < nextUnloadCheck)
+                    continue;
 
-                // Perform at most one full collection per frame for the entire batch,
-                // rather than blocking the render thread with ten collections per plugin.
-                GC.Collect();
-                GC.WaitForPendingFinalizers();
-
+                nextUnloadCheck = Environment.TickCount64 + 1000;
+                var collections = GC.CollectionCount(2);
                 lock (PendingPluginUnloads)
                 {
                     for (var i = PendingPluginUnloads.Count - 1; i >= 0; i--)
@@ -601,15 +623,42 @@ namespace GameHelper.Plugin
                             continue;
                         }
 
-                        pending.Attempts++;
-                        if (pending.Attempts < MaxUnloadGcAttempts)
+                        if (collections - pending.InitialCollectionCount < UnloadCollectionThreshold)
                         {
                             continue;
                         }
 
                         Console.WriteLine(
-                            $"[PManager] {pending.Name}: ALC still alive after {MaxUnloadGcAttempts} GC cycles - likely retained by plugin state or a static reflection cache.");
+                            $"[PManager] {pending.Name}: ALC still alive after {UnloadCollectionThreshold} full collections; check plugin registrations and background jobs.");
                         PendingPluginUnloads.RemoveAt(i);
+                    }
+                }
+            }
+        }
+
+        private static void RefreshDispatchLists()
+        {
+            LoadedSnapshot = Plugins.ToArray();
+            updatePlugins = Plugins.Where(container => container.Plugin is IPluginUpdate).ToArray();
+        }
+
+        private static IEnumerator<Wait> UpdatePlugins()
+        {
+            while (true)
+            {
+                yield return new Wait(GameHelperEvents.PostPerFrameDataUpdate);
+                foreach (var container in updatePlugins)
+                {
+                    if (!container.Metadata.Enable) continue;
+                    try
+                    {
+                        using var profile = PerformanceProfiler.Profile(container.Plugin.GetType().FullName ?? container.Name, "Update");
+                        ((IPluginUpdate)container.Plugin).Update();
+                        if (container.FailedPhase == "update") container.FailedPhase = null;
+                    }
+                    catch (Exception error)
+                    {
+                        RecordFailure(container, "update", error);
                     }
                 }
             }
@@ -630,13 +679,7 @@ namespace GameHelper.Plugin
                     continue;
                 }
 
-                PluginContainer[] snapshot;
-                lock (Plugins)
-                {
-                    snapshot = Plugins.ToArray();
-                }
-
-                foreach (var container in snapshot)
+                foreach (var container in LoadedSnapshot)
                 {
                     if (container.Metadata.Enable)
                     {
@@ -644,10 +687,11 @@ namespace GameHelper.Plugin
                         {
                             using var _ = PerformanceProfiler.Profile(container.Plugin.GetType().FullName ?? string.Empty, "DrawUI");
                             container.Plugin.DrawUI();
+                            if (container.FailedPhase == "draw") container.FailedPhase = null;
                         }
                         catch (Exception ex)
                         {
-                            Console.WriteLine($"[PManager.DrawPluginUiRenderCoroutine] {container.Name} threw: {ex}");
+                            RecordFailure(container, "draw", ex);
                         }
                     }
                 }
@@ -666,7 +710,7 @@ namespace GameHelper.Plugin
 
             internal WeakReference AlcReference { get; }
 
-            internal int Attempts { get; set; }
+            internal int InitialCollectionCount { get; } = GC.CollectionCount(2);
         }
     }
 }

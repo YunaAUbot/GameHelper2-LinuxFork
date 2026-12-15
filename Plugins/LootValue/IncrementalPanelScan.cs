@@ -104,6 +104,20 @@ internal sealed class IncrementalPanelScan<TNode, TCandidate, TPrepared, TResult
 		Snapshot = Array.Empty<TResult>();
 	}
 
+	// A market revision or a new display floor invalidates results, not the UI tree.
+	// Replay all groups (including earlier misses), with live rectangles and validation.
+	public void RestartPricing()
+	{
+		Snapshot = Array.Empty<TResult>();
+		if (Identity == 0 || !IsComplete && phase == ScanPhase.Traversal)
+		{
+			return;
+		}
+		ResetWork(keepCandidates: true);
+		IsComplete = false;
+		LastRunSucceeded = false;
+	}
+
 	public void Advance(ref PanelScanBudget budget)
 	{
 		while (TryAdvance(ref budget))
@@ -241,7 +255,7 @@ internal sealed class IncrementalPanelScan<TNode, TCandidate, TPrepared, TResult
 	private void Complete()
 	{
 		Snapshot = workingSnapshot.ToArray();
-		ResetWork();
+		ResetWork(keepCandidates: true);
 		IsComplete = true;
 		LastRunSucceeded = true;
 	}
@@ -253,10 +267,10 @@ internal sealed class IncrementalPanelScan<TNode, TCandidate, TPrepared, TResult
 		LastRunSucceeded = false;
 	}
 
-	private void ResetWork()
+	private void ResetWork(bool keepCandidates = false)
 	{
 		traversalQueue.Clear();
-		candidates.Clear();
+		if (!keepCandidates) candidates.Clear();
 		workingSnapshot.Clear();
 		candidateEnumerator?.Dispose();
 		candidateEnumerator = null;

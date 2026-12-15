@@ -24,7 +24,7 @@ var token = Enumerable.Repeat((byte)0xAB,32).ToArray(); // Fixture-only public t
 var heartbeat = Path.Combine(Path.GetTempPath(), "gh-text-" + Guid.NewGuid() + ".alive");
 File.WriteAllText(heartbeat, $"{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()} 0 0 0 800 600\n");
 var start = new ProcessStartInfo(args[0]) { UseShellExecute = false };
-foreach(var value in new[] {"0","0","800","600","90",heartbeat,port.ToString(),Convert.ToHexString(token)}) start.ArgumentList.Add(value);
+foreach(var value in new[] {"0","0","800","600","90",heartbeat,port.ToString(),Convert.ToHexString(token),"0"}) start.ArgumentList.Add(value);
 using var helper = Process.Start(start)!;
 var inner = X.XOpenDisplay(IntPtr.Zero);
 var innerAuthority=Environment.GetEnvironmentVariable("XAUTHORITY");

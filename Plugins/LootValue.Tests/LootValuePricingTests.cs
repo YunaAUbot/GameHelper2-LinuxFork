@@ -107,7 +107,46 @@ public sealed class LootValuePricingTests
 
     private static PriceQuery Query(string name) => new(name, Array.Empty<string>(), string.Empty, string.Empty, name);
 
-    private sealed class StubProvider : IPriceProvider
+    [Fact]
+    public void InFlightPassPinsLookupResolutionAndRatesUntilRepricing()
+    {
+        var first = new StubProvider(new PriceQuote(12m, 1m, 3m, "first"), displayName: "Old");
+        var second = new StubProvider(new PriceQuote(18m, 2m, 6m, "second"), displayName: "New") { Revision = 2 };
+        var provider = new SwitchingProvider(first);
+        var pass = LootValuePricingPass.Capture(() => provider);
+        provider.Current = second;
+        var next = LootValuePricingPass.Capture(() => provider);
+
+        Assert.False(pass.SameGeneration(next));
+        Assert.True(pass.TryResolveDisplayName("art", out var name));
+        Assert.Equal("Old", name);
+        Assert.True(pass.TryPrice(Query(name), 2, 1, out var oldPrice));
+        Assert.Equal(6m, oldPrice.ExaltedValue);
+        Assert.True(next.TryPrice(Query("New"), 2, 1, out var newPrice));
+        Assert.Equal(12m, newPrice.ExaltedValue);
+    }
+
+    [Fact]
+    public void DistinguishesUnpricedAndInvalidFromMissingProvider()
+    {
+        var decisions = new PriceDecisions();
+        var query = Query("unknown");
+        Assert.False(LootValuePricingPass.Capture(() => null).TryPrice(query, 1, 1, out _, decisions));
+        Assert.False(LootValuePricingPass.Capture(() => new StubProvider(null, false)).TryPrice(query, 1, 1, out _, decisions));
+        Assert.False(LootValuePricingPass.Capture(() => new StubProvider(null)).TryPrice(query, 1, 1, out _, decisions));
+        Assert.Equal(1, decisions.NoProvider);
+        Assert.Equal(1, decisions.NoPriceData);
+        Assert.Equal(1, decisions.InvalidQuote);
+        Assert.Equal(0, decisions.Priced);
+    }
+
+    private sealed class SwitchingProvider(IPriceSnapshot snapshot) : StubProvider(null), IPriceSnapshotProvider
+    {
+        public IPriceSnapshot Current { get; set; } = snapshot;
+        public IPriceSnapshot CaptureSnapshot() => Current;
+    }
+
+    private class StubProvider : IPriceProvider, IPriceSnapshot
     {
         private readonly PriceQuote? quote;
         private readonly bool succeeds;
@@ -119,6 +158,10 @@ public sealed class LootValuePricingTests
             this.succeeds = succeeds;
             this.displayName = displayName;
         }
+
+        public long Revision { get; init; } = 1;
+        public decimal ChaosPerDivine => quote!.ChaosValue / quote.DivineValue;
+        public decimal ChaosPerExalted => quote!.ChaosValue / quote.ExaltedValue;
 
         public List<PriceQuery> CapturedQueries { get; } = new();
 

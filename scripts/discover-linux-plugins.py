@@ -7,17 +7,22 @@ import sys
 import xml.etree.ElementTree as ET
 
 
+def is_auxiliary(name):
+    return (name.lower() in ('bin', 'obj', 'sampleplugintemplate')
+            or name.startswith('.')
+            or re.search(r'(^|[._-])(tests?|tools?|diagnostics?|samples?|examples?)([._-]|$)',
+                         name, re.I) is not None)
+
+
 def discover(repo):
     projects = []
     names = set()
     for directory, dirs, files in os.walk(repo / 'Plugins', followlinks=False):
         dirs[:] = sorted(d for d in dirs if not (
-            d.lower() in ('bin', 'obj', 'sampleplugintemplate')
-            or d.startswith('.') or re.search(r'(^|[._-])tests?$', d, re.I)
-            or (Path(directory) / d).is_symlink()))
+            is_auxiliary(d) or (Path(directory) / d).is_symlink()))
         for filename in sorted(files):
             path = Path(directory) / filename
-            if path.suffix != '.csproj' or re.search(r'(^|[._-])tests?$', path.stem, re.I):
+            if path.suffix != '.csproj' or is_auxiliary(path.stem):
                 continue
             root = ET.parse(path).getroot()
             if any(element.tag.rsplit('}', 1)[-1] == 'IsTestProject'

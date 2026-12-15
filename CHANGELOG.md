@@ -6,6 +6,111 @@ Path of Exile 2. Game patch numbers in the entries refer to the targeted game ve
 Sections marked **For plugin devs** describe newly exposed APIs you can read
 from your own plugins via `Core.*`.
 
+## [Unreleased] — Linux fork
+
+- Restored Atlas routes and the Head of the King planner after the December 15 patch. Effigy quest previews now use the highlighted starts next to the Ritual origin.
+
+- Preload scans run only when a consumer requests them. Failed reads are summarized, and stale UI parents are removed instead of reread every frame.
+- Radar fits terrain images to the native renderer's current texture limits.
+- Native overlay presentation has separate foreground, background and minimized FPS limits. Lower presentation rates do not slow plugin updates.
+- The profiler reports frame percentiles, plugin time and allocations, and writes bounded slow-frame reports without requiring the profiler window to be open.
+- DevBridge exposes versioned, read-only plugin diagnostics through a local MCP adapter. Local builds record the host and plugin identities for compatibility checks.
+- Local builds replace the installation atomically and retain a backup. The Git plugin worker no longer repeats full discovery and hashing while idle.
+
+## [3.0.6] - 2026-12-15
+
+### Added
+
+- Enable **Conquerors** in the plugin list to plan battles on the world map.
+  Select or hover a mission to see the enemy lineup and a suggested army.
+  **Lock enemy** keeps that matchup while you browse other missions.
+- Open your army to include reserve troops. Gold labels show where each
+  recommended stack belongs. Green borders confirm correct placements.
+- Reserve cards and correctly placed troops show estimated effective power
+  above the stack's gray base power. Green means higher, red means lower,
+  and white means equal. Estimates account for placement, resistances,
+  troop abilities and bonuses to allies.
+- The planner accounts for 2×2, 2×3 and 2×4 formations. It reserves Back 3
+  for missions flagged as sieges, based on the layout in Arid Reservoir.
+
+### For plugin devs
+
+- `WorldMapContainer` and `GetPanelAt` on `ImportantUiElements` expose the
+  shared world map and let plugins resolve additional panels.
+  `Core.Process.TryRead<T>` reads fixed-size records through GameHelper.
+
+## [3.0.5] - 2026-12-14
+
+### Added
+
+- PlayerBuffBar can now show skill cooldowns alongside buffs and totems.
+  Each skill shows its available uses, maximum uses and time until the next
+  charge returns. A red border means no uses remain.
+- Choose skills under **Buff bars → Skill cooldowns**. The list opens by
+  default and updates as you change equipment or skills. Each bar remembers
+  its selections. Shroud starts on the first enabled bar.
+- The selector uses English in-game names and 851 bundled icons. Skills that
+  share an internal effect, such as Freezing Trap and Shrapnel Trap, can be
+  tracked independently.
+
+### For plugin devs
+
+- `Actor.CooldownSkillRows` lists distinct ActiveSkills rows.
+  `Actor.TryGetSkillCooldown` reports available uses, maximum uses and the
+  next recharge time at the current recovery rate.
+
+## [3.0.4] - 2026-12-13
+
+### Fixed
+
+- GameHelper recognizes both the expanded and minimized Escape menu in PoE 2
+  1.0 when using a keyboard and mouse. AutoHotKeyTrigger stops sending keys
+  while paused, preventing repeated Escape presses when health stays low.
+- Radar marks nearby terrain POIs as reached on area entry, even before you
+  open the map. It measures distance to the nearest point on the tile, so it
+  no longer draws a route back to an entrance you're standing beside.
+
+### Changed
+
+- AutoHotKeyTrigger continues evaluating condition previews while paused.
+  The “(Game paused)” label is green for true and red for false.
+
+### For plugin devs
+
+- `Core.States.GameCurrentState` reports `EscapeState` for both pause menu
+  layouts. Plugins can also check `Core.States.InGameStateObject.GameUi.IsPauseMenuOpen`.
+
+## [3.0.3] - 2026-12-12
+
+### Added
+
+- Radar's default POIs now cover 20 encounters across Acts 1–4, including
+  Werewolf Arena and Entombed Acolyte. The Colossus of Corruption shares
+  the Corruption Altar marker.
+- Nine of these encounters use entities or minimap icons for labels and
+  routes. They appear once Radar locates the object in the area. In-game
+  verification is still pending for most of the new markers, especially
+  Parasite's Lair and Bloated Whale Carcass.
+
+### Changed
+
+- Radar's icon picker now uses the PoE2 1.0.0 minimap sheet, with 197
+  additional occupied icon slots. Existing selections keep their coordinates.
+- Performance Stats is off by default. Saved preferences are preserved.
+
+### Fixed
+
+- Radar now uses the Supplies Chest icon at column 5, row 85 by default.
+- OffsetHelper now checks all tracked UI roots in its layout sweep.
+  Previously it skipped panels after the first six resolved roots.
+
+### For plugin devs
+
+- Added `Core.States.InGameStateObject.GameUi.GenericItemContainer` for the
+  mouse and keyboard UI. Its address is zero in controller mode.
+- Added a [Radar icon exporter](GameHelper/Data/README.md#radar-minimap-icons)
+  that converts the installed game's minimap texture to PNG.
+
 ## [3.0.2] - 2026-12-12
 
 ### Added
@@ -17,6 +122,7 @@ from your own plugins via `Core.*`.
 
 ### Fixed
 
+- LootValue keeps showing Ritual reward prices when the Favour window changes position in the UI hierarchy.
 - Refreshed monster categories, area names, stat IDs and animation IDs for
   PoE2 1.0.0. If your filters or trigger rules use numeric stat or animation
   IDs, check them against the new values before relying on them.

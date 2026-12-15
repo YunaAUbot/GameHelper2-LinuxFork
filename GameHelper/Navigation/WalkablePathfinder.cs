@@ -1,4 +1,4 @@
-namespace Radar
+namespace GameHelper.Navigation
 {
     using System;
     using System.Collections.Generic;
@@ -10,8 +10,23 @@ namespace Radar
     /// Uses 8-directional movement with corner-cutting prevention,
     /// Euclidean distance heuristic, and a configurable iteration cap.
     /// </summary>
-    public static class Pathfinder
+    public static class WalkablePathfinder
     {
+        public enum Outcome { Found, BlockedStart, BlockedEnd, DistanceLimit, CostLimit, IterationLimit, Disconnected }
+        public readonly record struct Result(List<Vector2>? Path, float Cost, Outcome Status)
+        {
+            public float SmoothedLength
+            {
+                get
+                {
+                    if (Path is not { Count: >= 2 }) return -1;
+                    float length = 0;
+                    for (int i = 1; i < Path.Count; i++) length += Vector2.Distance(Path[i - 1], Path[i]);
+                    return length;
+                }
+            }
+        }
+
         /// <summary>
         /// Maximum number of nodes the A* search will expand before giving up.
         /// Prevents runaway searches on disconnected or enormous maps.
@@ -51,6 +66,8 @@ namespace Radar
         /// <param name="maxIterations">Search budget (nodes to expand).</param>
         /// <param name="maxDistance">Maximum straight-line distance before skipping the search.</param>
         /// <param name="cancellationToken">Cancels search and smoothing after area changes.</param>
+        /// <param name="maxCost">Maximum admissible A* path cost.</param>
+        /// <param name="snapRadius">Maximum search radius for blocked endpoints.</param>
         /// <returns>Grid-space path from start to end, or null.</returns>
         public static List<Vector2>? FindPath(
             byte[] walkableData,
@@ -60,82 +77,42 @@ namespace Radar
             HashSet<(int, int)>? doorOverrides = null,
             int maxIterations = DefaultMaxIterations,
             float maxDistance = DefaultMaxDistance,
-            CancellationToken cancellationToken = default)
-        {
-            return FindPath(
-                walkableData,
-                bytesPerRow,
-                (int)Math.Round(start.X),
-                (int)Math.Round(start.Y),
-                (int)Math.Round(end.X),
-                (int)Math.Round(end.Y),
-                doorOverrides,
-                maxIterations,
-                maxDistance,
-                cancellationToken);
-        }
+            CancellationToken cancellationToken = default,
+            float maxCost = float.PositiveInfinity,
+            int snapRadius = 300) =>
+            Search(walkableData, bytesPerRow, start, end, doorOverrides, maxIterations, maxDistance,
+                cancellationToken, maxCost, snapRadius).Path;
 
-        /// <summary>
-        /// Finds the shortest path from (startX,startY) to (endX,endY).
-        /// </summary>
-        public static List<Vector2>? FindPath(
-            byte[] walkableData,
-            int bytesPerRow,
-            int startX,
-            int startY,
-            int endX,
-            int endY,
-            HashSet<(int, int)>? doorOverrides = null,
-            int maxIterations = DefaultMaxIterations,
-            float maxDistance = DefaultMaxDistance,
-            CancellationToken cancellationToken = default)
+        // Charge diagnostics need the unbounded grid cost even when the displayed path
+        // is too long. Share the search and omit predecessor storage in that case.
+        public static Result Search(
+            byte[] walkableData, int bytesPerRow, Vector2 start, Vector2 end,
+            HashSet<(int, int)>? doorOverrides = null, int maxIterations = DefaultMaxIterations,
+            float maxDistance = DefaultMaxDistance, CancellationToken cancellationToken = default,
+            float maxCost = float.PositiveInfinity, int snapRadius = 300, bool measureBeyondLimit = false)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            // If start is blocked (player near a wall), find the nearest walkable cell.
-            if (!LineWalker.IsWalkable(walkableData, bytesPerRow, startX, startY, doorOverrides))
-            {
-                if (!TryFindNearestWalkable(
-                        walkableData, bytesPerRow, startX, startY, doorOverrides,
-                        out startX, out startY))
-                {
-                    return null;
-                }
-            }
+            int startX = (int)Math.Round(start.X), startY = (int)Math.Round(start.Y);
+            int endX = (int)Math.Round(end.X), endY = (int)Math.Round(end.Y);
+            if (!TryFindNearestWalkable(walkableData, bytesPerRow, startX, startY, doorOverrides,
+                    out startX, out startY, snapRadius, cancellationToken))
+                return new(null, -1, Outcome.BlockedStart);
 
-            // Skip A* for distant targets unless the caller lifts the distance limit.
-            if (maxDistance < float.PositiveInfinity)
-            {
-                var distanceX = (double)endX - startX;
-                var distanceY = (double)endY - startY;
-                if (maxDistance < 0 || (distanceX * distanceX) + (distanceY * distanceY) > (double)maxDistance * maxDistance)
-                {
-                    return null;
-                }
-            }
-
-            // If end is blocked, find the nearest walkable neighbor instead.
-            // POIs are sometimes placed on non-walkable tiles at terrain boundaries.
-            if (!LineWalker.IsWalkable(walkableData, bytesPerRow, endX, endY, doorOverrides))
-            {
-                if (!TryFindNearestWalkable(
-                        walkableData, bytesPerRow, endX, endY, doorOverrides, out endX, out endY))
-                {
-                    return null;
-                }
-            }
-
-            // Already there
+            double distanceX = (double)endX - startX, distanceY = (double)endY - startY;
+            bool tooFar = maxDistance < 0 || distanceX * distanceX + distanceY * distanceY > (double)maxDistance * maxDistance;
+            if (tooFar && !measureBeyondLimit) return new(null, -1, Outcome.DistanceLimit);
+            if (!TryFindNearestWalkable(walkableData, bytesPerRow, endX, endY, doorOverrides,
+                    out endX, out endY, snapRadius, cancellationToken))
+                return new(null, -1, Outcome.BlockedEnd);
             if (startX == endX && startY == endY)
-            {
-                return new List<Vector2> { new(startX, startY) };
-            }
+                return tooFar ? new(null, 0, Outcome.DistanceLimit) : new([new(startX, startY)], 0, Outcome.Found);
 
             var startKey = (startX, startY);
             var goalKey = (endX, endY);
 
             // A* data structures
             var openSet = new PriorityQueue<((int x, int y) node, float g), float>();
-            var cameFrom = new Dictionary<(int x, int y), (int x, int y)>();
+            var cameFrom = tooFar ? null : new Dictionary<(int x, int y), (int x, int y)>();
             var gScore = new Dictionary<(int x, int y), float>();
 
             float Heuristic(int x, int y)
@@ -150,21 +127,23 @@ namespace Radar
 
             var iterations = 0;
 
-            while (openSet.Count > 0 && iterations < maxIterations)
+            while (iterations < maxIterations && openSet.TryDequeue(out var entry, out var estimate))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var entry = openSet.Dequeue();
+                if (estimate > maxCost) return new(null, -1, Outcome.CostLimit);
                 var current = entry.node;
                 if (entry.g != gScore[current]) continue; // Superseded queue entry.
                 iterations++;
 
                 if (current == goalKey)
                 {
+                    if (cameFrom == null) return new(null, entry.g, Outcome.DistanceLimit);
                     var rawPath = ReconstructPath(cameFrom, current, startKey);
-                    return SmoothPath(walkableData, bytesPerRow, rawPath, doorOverrides, cancellationToken);
+                    return new(SmoothPath(walkableData, bytesPerRow, rawPath, doorOverrides, cancellationToken),
+                        entry.g, Outcome.Found);
                 }
 
-                var currentG = gScore[current];
+                var currentG = entry.g;
 
                 // Expand neighbors
                 foreach (var (dx, dy, moveCost) in Neighbors)
@@ -196,7 +175,7 @@ namespace Radar
                     if (!gScore.TryGetValue(neighborKey, out var existingG) ||
                         tentativeG < existingG)
                     {
-                        cameFrom[neighborKey] = current;
+                        if (cameFrom != null) cameFrom[neighborKey] = current;
                         gScore[neighborKey] = tentativeG;
                         var fScore = tentativeG + Heuristic(nx, ny);
                         openSet.Enqueue((neighborKey, tentativeG), fScore);
@@ -204,8 +183,7 @@ namespace Radar
                 }
             }
 
-            // Path not found (disconnected or exceeded iteration budget)
-            return null;
+            return new(null, -1, openSet.Count == 0 ? Outcome.Disconnected : Outcome.IterationLimit);
         }
 
         /// <summary>
@@ -221,7 +199,7 @@ namespace Radar
             HashSet<(int, int)>? doorOverrides,
             out int resultX,
             out int resultY,
-            int maxRadius = 75)
+            int maxRadius, CancellationToken cancellationToken)
         {
             // Check the target cell itself first
             if (LineWalker.IsWalkable(walkableData, bytesPerRow, x, y, doorOverrides))
@@ -234,6 +212,7 @@ namespace Radar
             // Expanding ring search — only walk the perimeter of each ring
             for (var r = 1; r <= maxRadius; r++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 // Top and bottom edges (including corners)
                 for (var dx = -r; dx <= r; dx++)
                 {

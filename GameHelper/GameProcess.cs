@@ -139,6 +139,14 @@ namespace GameHelper
         /// </summary>
         internal SafeMemoryHandle Handle { get; private set; } = null!;
 
+        /// <summary>Reads a fixed-size game record without exposing the process handle to plugins.</summary>
+        public bool TryRead<T>(IntPtr address, out T value) where T : unmanaged
+        {
+            value = default;
+            return address != IntPtr.Zero && this.Handle is { IsClosed: false } reader &&
+                   reader.TryReadMemory(address, out value);
+        }
+
         /// <summary>
         ///     Closes the handle for the game and releases all the resources.
         /// </summary>
@@ -167,9 +175,10 @@ namespace GameHelper
         /// </returns>
         private IEnumerator<Wait> FindAndOpen()
         {
-            while (true)
+            // Search on the first frame; only retries need the polling delay.
+            for (double delay = 0d; ; delay = 2d)
             {
-                yield return new Wait(2d);
+                yield return new Wait(delay);
 
                 // If the user already picked an instance via the popup,
                 // Information is already set; just open it.

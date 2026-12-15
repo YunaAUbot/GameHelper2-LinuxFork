@@ -4,16 +4,16 @@
 // The test inserts the actual PManager reload/discovery methods at the marker.
 // Lifecycle stubs deliberately retain every old ALC, modeling deferred unload.
 using System.Reflection;
-using System.Runtime.Loader;
 namespace GameHelper.Plugin;
 internal record PluginMetadata { public bool Enable { get; set; } }
 internal record PluginWithName(string Name, Assembly Plugin, PluginAssemblyLoadContext Alc);
 internal record PluginContainer(string Name, Assembly Plugin, PluginMetadata Metadata, PluginAssemblyLoadContext Alc);
-internal class PluginAssemblyLoadContext(string path) : AssemblyLoadContext(isCollectible: true);
+internal interface IPCore { }
 internal static class State { internal static DirectoryInfo PluginsDirectory = null!; }
 internal static class PManager
 {
     internal static readonly List<PluginContainer> Plugins = new();
+    private static void RefreshDispatchLists() { }
     private static readonly Dictionary<string, PluginMetadata> PluginMetadataByName = new();
     private static readonly List<PluginAssemblyLoadContext> Retained = new();
     private static void SaveAndDisablePlugin(PluginContainer plugin) { }

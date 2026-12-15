@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Trusted source installer. Builds execute unrestricted code as the desktop user."""
-import argparse, contextlib, ctypes, errno, hashlib, json, os, pathlib, re, shutil, signal, subprocess, tempfile, time, uuid, urllib.parse, xml.etree.ElementTree as ET
+import argparse, contextlib, ctypes, errno, hashlib, json, os, pathlib, re, shutil, signal, struct, subprocess, tempfile, time, uuid, urllib.parse, xml.etree.ElementTree as ET
 
 class InstallError(Exception): pass
 
@@ -36,17 +36,31 @@ def metadata(relative):
     return relative.parts[0] in ('.git', CHECKOUT, MANIFEST, STATE, '.git-status.json', '.git-source-owner.json')
 
 
+def sha256(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
 def file_hashes(path, artifacts_only=False):
     safe_tree(path)
-    return {str(f.relative_to(path)): hashlib.sha256(f.read_bytes()).hexdigest()
-            for f in sorted(path.rglob('*')) if f.is_file()
-            and (not artifacts_only or (not metadata(f.relative_to(path))
-                 and not is_configuration(f.relative_to(path))))}
+    hashes = {}
+    for base, dirs, files in os.walk(path):
+        directory = pathlib.Path(base)
+        if artifacts_only and directory == path:
+            dirs[:] = [d for d in dirs if not metadata(pathlib.Path(d)) and not is_configuration(pathlib.Path(d))]
+        for name in files:
+            item = directory/name
+            relative = item.relative_to(path)
+            if artifacts_only and (metadata(relative) or is_configuration(relative)): continue
+            if item.is_file(): hashes[str(relative)] = sha256(item)
+    return hashes
 
 
-def write_build_manifest(output, url, name, commit):
-    atomic(output/MANIFEST, {'schema': 1, 'url': url, 'name': name, 'commit': commit,
-                           'files': file_hashes(output, True)})
+def write_build_manifest(output, url, name, commit, *, assembly=None, host_hash=None):
+    manifest = dict(schema=1, url=url, name=name, commit=commit, files=file_hashes(output, True))
+    if assembly is not None:
+        manifest.update(assembly=assembly, hostSha256=host_hash)
+    atomic(output/MANIFEST, manifest)
 
 
 def proven_commit(target, url, name, proof=None):
@@ -60,10 +74,14 @@ def proven_commit(target, url, name, proof=None):
     except (OSError, ValueError, InstallError): return None
 
 
-def safe_tree(path):
-    path = pathlib.Path(path)
+def safe_path(path):
     for parent in (path, *path.parents):
         if parent.is_symlink(): raise InstallError('Symlink paths are not supported.')
+
+
+def safe_tree(path):
+    path = pathlib.Path(path)
+    safe_path(path)
     count = size = 0
     if path.exists():
         for base, dirs, files in os.walk(path, followlinks=False):
@@ -76,10 +94,16 @@ def safe_tree(path):
     return count, size
 
 def atomic(path, value):
-    safe_tree(path.parent)
-    temporary = path.with_suffix('.tmp')
-    if temporary.is_symlink() or path.is_symlink(): raise InstallError('Unsafe state path.')
-    temporary.write_text(json.dumps(value)); temporary.replace(path)
+    # A heartbeat must not walk every pending build, checkout and backup.
+    safe_path(path)
+    temporary = tempfile.NamedTemporaryFile(mode='w', dir=path.parent, prefix=path.name+'.', delete=False)
+    try:
+        with temporary:
+            json.dump(value, temporary)
+        os.replace(temporary.name, path)
+    except BaseException:
+        pathlib.Path(temporary.name).unlink(missing_ok=True)
+        raise
 
 def rename_absent(source, target):
     """Linux atomic directory publication; never replace even an empty target."""
@@ -99,14 +123,94 @@ def exchange(source, target):
         raise InstallError('Atomic update failed; existing plugin retained.')
 
 
+class PluginEvents:
+    """Linux change hints for the UI cache only. Never authorize a build from these."""
+    # CLOSE_WRITE, ATTRIB, MOVED_FROM/TO, CREATE, DELETE, DELETE_SELF, MOVE_SELF.
+    MASK = 0x00000fcc
+    HEADER = struct.Struct('iIII')
+
+    def __init__(self):
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.fd = self.libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        self.watches = {}
+        self.complete = self.fd >= 0
+
+    def close(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def watch(self, directory, plugin=None, names=None):
+        if self.fd < 0: return
+        # ONLYDIR | DONT_FOLLOW
+        wd = self.libc.inotify_add_watch(self.fd, os.fsencode(directory), self.MASK | 0x03000000)
+        if wd < 0:
+            self.complete = False
+        else:
+            self.watches[wd] = (plugin, names)
+
+    def subscribe(self, worker):
+        if not worker.plugins.is_dir():
+            self.watch(worker.app, names={'Plugins'})
+            return
+        self.watch(worker.plugins)
+        for source in worker.sources:
+            name = source['name']
+            target = worker.plugins/name
+            # Ignore frequent config, cache and diagnostic writes in local plugins.
+            self.watch(target, name, {STATE, MANIFEST, CHECKOUT, '.git', name+'.dll'})
+            repo = worker.checkout(target)
+            if (target/CHECKOUT).is_dir():
+                self.watch(target/CHECKOUT, name, {'.git'})
+            if not repo: continue
+            git = repo/'.git'
+            if git.is_dir():
+                self.watch(git, name, {'HEAD', 'config', 'packed-refs', 'refs'})
+                if (git/'refs').is_dir():
+                    self.watch(git/'refs', name)
+                    for base, _, _ in os.walk(git/'refs/heads'):
+                        self.watch(base, name)
+            else:
+                # A linked worktree's refs can live outside the installation.
+                self.complete = False
+            if source.get('verifiedInstalledVersion'):
+                for base, dirs, _ in os.walk(target):
+                    if pathlib.Path(base) == target:
+                        dirs[:] = [d for d in dirs if not metadata(pathlib.Path(d)) and not is_configuration(pathlib.Path(d))]
+                        self.watch(target, name)
+                    else:
+                        self.watch(base, name)
+
+    def changed(self):
+        dirty = set()
+        while self.fd >= 0:
+            try: events = os.read(self.fd, 65536)
+            except BlockingIOError: break
+            offset = 0
+            while offset < len(events):
+                wd, mask, _, size = self.HEADER.unpack_from(events, offset)
+                offset += self.HEADER.size
+                filename = os.fsdecode(events[offset:offset+size].rstrip(b'\0'))
+                offset += size
+                if wd not in self.watches or mask & 0x4000: return None  # queue overflow
+                plugin, names = self.watches[wd]
+                if filename and names is not None and filename not in names: continue
+                if plugin is None:
+                    if not filename: return None
+                    dirty.add(filename)
+                elif not filename.startswith('.git-status.json') and not (filename and is_configuration(pathlib.Path(filename))):
+                    dirty.add(plugin)
+        return dirty
+
+
 class Worker:
-    def __init__(self, app, allow_local=False, read_only=False):
+    def __init__(self, app, allow_local=False, read_only=False, *, discover_on_init=True):
         self.app=pathlib.Path(app).absolute(); safe_tree(self.app)
         self.plugins=self.app/'Plugins'; self.home=self.app/'PluginSources'
         if not read_only: self.home.mkdir(exist_ok=True)
         self.allow_local=allow_local; self.child=None; self.sources=[]
-        # Legacy registry/pending/backups are left untouched and never consumed.
-        self.discover()
+        # CLI commands discover fresh state themselves; other callers can use the initial snapshot.
+        if discover_on_init: self.discover()
 
     def checkout(self, target):
         for repo in (target/CHECKOUT, target):
@@ -127,7 +231,8 @@ class Worker:
             gitdir=(repo/pointer[8:]).resolve()
         common=gitdir
         if (gitdir/'commondir').is_file(): common=(gitdir/(gitdir/'commondir').read_text().strip()).resolve()
-        safe_tree(gitdir); safe_tree(common)
+        safe_tree(gitdir)
+        if common != gitdir: safe_tree(common)
         if not (gitdir/'HEAD').is_file() or not (common/'objects').is_dir():
             raise InstallError('Not a plugin checkout.')
         with tempfile.TemporaryDirectory(prefix='plugin-check-') as directory:
@@ -154,12 +259,15 @@ class Worker:
         info=target.stat()
         return [info.st_dev, info.st_ino]
 
-    def discover(self):
+    def discover(self, changed=None):
         previous={s['name']:s for s in self.sources}; found=[]
         if self.plugins.exists():
             for target in sorted(self.plugins.iterdir()):
                 branch=None
                 if not target.is_dir() or target.name.startswith('.'): continue
+                if changed is not None and target.name not in changed and target.name in previous:
+                    found.append(previous[target.name])
+                    continue
                 try:
                     safe_tree(target)
                     key=self.folder_key(target)
@@ -206,11 +314,19 @@ class Worker:
         self.sources=found
         return found
 
-    def save(self):
+    def save(self, sources=None):
         # Disposable UI snapshot, never an input to discovery or installation.
-        for source in self.sources:
-            if self.same_folder(source) and self.checkout(self.plugins/source['name']):
-                try: atomic(self.plugins/source['name']/'.git-status.json', source)
+        for source in self.sources if sources is None else sources:
+            target=self.plugins/source['name']
+            if self.same_folder(source) and self.checkout(target):
+                path=target/'.git-status.json'
+                safe_path(path)
+                try:
+                    if path.is_file():
+                        try:
+                            if json.loads(path.read_text()) == source: continue
+                        except ValueError: pass
+                    atomic(path, source)
                 except FileNotFoundError: pass
 
     def save_state(self, source):
@@ -234,9 +350,15 @@ class Worker:
             self.child=subprocess.Popen(args,cwd=cwd,env=env,stdout=output if capture else subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
             deadline=time.monotonic()+timeout
             while self.child.poll() is None:
-                if time.monotonic()>deadline: raise subprocess.TimeoutExpired(args,timeout)
                 if cwd: safe_tree(cwd)
-                time.sleep(0.2)
+                remaining=deadline-time.monotonic()
+                if remaining<=0: raise subprocess.TimeoutExpired(args,timeout)
+                # Revalidate long-running jobs every 200 ms without making
+                # each short Git query wait out the entire interval.
+                try:
+                    self.child.wait(timeout=min(0.2,remaining))
+                except subprocess.TimeoutExpired:
+                    continue
             if self.child.returncode: raise InstallError('Git or build failed. Check repository access, SDK and project compatibility.')
             if output:
                 output.seek(0); return output.read(65536).decode('utf-8').strip()
@@ -292,23 +414,23 @@ class Worker:
             if repo is None or not source.get('url'): raise InstallError('No linked Git checkout.')
             with self.check_context(repo) as context:
                 head=self.git_output(['rev-parse','HEAD'],context); source['sourceHead']=head
-                commit=proven_commit(self.plugins/source['name'],source['url'],source['name'])
-                if commit: source['verifiedInstalledVersion']=commit
                 git,_=self.git_transport(source['url'],source.get('auth','none'))
                 remote_ref=source.get('remoteRef','HEAD')
                 if remote_ref!='HEAD' and not remote_ref.startswith('refs/heads/'):
                     raise InstallError('Unsupported upstream branch.')
-                self.run(git+['fetch','--no-tags','--no-recurse-submodules','--',source['url'],remote_ref],cwd=context)
-                remote_head=self.git_output(['rev-parse','FETCH_HEAD'],context)
-                source['sourceRevisionState'],source['sourceBehind']=self.relation(context,head,remote_head)
-                commit=proven_commit(self.plugins/source['name'],source['url'],source['name'])
+                try:
+                    self.run(git+['fetch','--no-tags','--no-recurse-submodules','--',source['url'],remote_ref],cwd=context)
+                    remote_head=self.git_output(['rev-parse','FETCH_HEAD'],context)
+                    source['sourceRevisionState'],source['sourceBehind']=self.relation(context,head,remote_head)
+                finally:
+                    commit=proven_commit(self.plugins/source['name'],source['url'],source['name'])
+                    if commit: source['verifiedInstalledVersion']=commit
                 if commit:
-                    source['verifiedInstalledVersion']=commit
                     source['revisionState'],source['behind']=self.relation(context,commit,remote_head)
             source['checkedAt']=int(time.time()); source.pop('checkError',None)
         except (OSError,ValueError,InstallError):
             source['checkError']='Repository unavailable or build provenance unverified; files retained.'
-        self.save()
+        self.save([source])
         return source['revisionState']
 
     def check_target(self, name, url):
@@ -347,9 +469,16 @@ class Worker:
         self.run([os.environ.get('DOTNET','dotnet'),'build',str(project),'-c','Release','-p:EnableWindowsTargeting=true','-p:SkipNativeGpuOverlayBuild=true','-p:CopyLocalLockFileAssemblies=true','-o',str(output)], cwd=temp)
         safe_tree(output)
         dll=output/(name+'.dll')
-        if not dll.is_file() or dll.read_bytes()[:2]!=b'MZ': raise InstallError('Build produced no plugin assembly.')
+        if not dll.is_file(): raise InstallError('Build produced no plugin assembly.')
         validator=pathlib.Path(__file__).parent/'plugin-assembly-check/PluginAssemblyCheck.csproj'
-        self.run([os.environ.get('DOTNET','dotnet'),'run','--project',str(validator),'-c','Release','--',str(dll)], cwd=temp)
+        host_dll=self.app/'GameHelper.dll'
+        host_hash=sha256(host_dll) if host_dll.is_file() else None
+        command=[os.environ.get('DOTNET','dotnet'),'run','--project',str(validator),'-c','Release','--',str(dll)]
+        if host_hash: command.append(str(self.app))
+        report=self.run(command, cwd=temp, capture=True)
+        try: assembly=json.loads(report.splitlines()[-1])
+        except (ValueError, IndexError):
+            raise InstallError('Plugin assembly validation produced no metadata.') from None
         # Host dependencies must resolve from the running application.
         for host in self.app.glob('*.dll'):
             bundled=output/host.name
@@ -358,7 +487,7 @@ class Worker:
         localization=project.parent/'Localization'
         if localization.is_dir() and not (output/'Localization').exists(): shutil.copytree(localization,output/'Localization')
         shutil.copytree(repo,output/CHECKOUT)
-        write_build_manifest(output,url,name,version)
+        write_build_manifest(output,url,name,version,assembly=assembly,host_hash=host_hash)
         return name,output
 
     def install(self, url, trust, auth=None, expected=None):
@@ -368,7 +497,11 @@ class Worker:
         linked=[s for s in self.sources if s.get('url')==url]
         if len(linked)>1 and expected is None: raise InstallError('Select the existing plugin row to update.')
         existing=expected if expected is not None else next(iter(linked),None)
-        if existing and not self.same_folder(existing): raise InstallError('Plugin removed; update cancelled.')
+        if existing:
+            current=next((s for s in linked if s['name']==existing['name']),None)
+            if not current or current['folderKey']!=existing.get('folderKey') or not self.same_folder(current):
+                raise InstallError('Plugin removed or relinked; update cancelled.')
+            existing=current
         auth=auth or (existing.get('auth','none') if existing else 'none')
         git,transport=self.git_transport(url,auth)
         active_files=file_hashes(self.plugins/existing['name'],True) if existing else None
@@ -413,6 +546,7 @@ class Worker:
     def activate(self):
         # Only a pending reference inside a present folder authorizes activation.
         # Orphaned legacy staging/backups never become reinstall instructions.
+        activated=False
         for source in self.discover():
             pending=source.get('pending')
             if not pending or not source.get('url'): continue
@@ -422,8 +556,14 @@ class Worker:
             if not self.same_folder(source) or source['folderKey']!=pending.get('folderKey'): continue
             safe_tree(staged)
             if not staged.is_dir(): raise InstallError('Pending update unavailable; active plugin retained.')
-            if proven_commit(staged,source['url'],source['name'])!=pending['version']:
+            try: proof=json.loads((staged/MANIFEST).read_text())
+            except (OSError,ValueError):
+                raise InstallError('Staged build manifest unavailable; active plugin retained.') from None
+            if proven_commit(staged,source['url'],source['name'],proof)!=pending['version']:
                 raise InstallError('Staged build provenance changed; active plugin retained.')
+            host=self.app/'GameHelper.dll'
+            if proof.get('hostSha256') and (not host.is_file() or sha256(host)!=proof['hostSha256']):
+                raise InstallError('Host changed since staging; rebuild the plugin before activation.')
             if json.loads((staged/STATE).read_text()).get('instance')!=source.get('instance'):
                 raise InstallError('Staged update belongs to another installation.')
             if file_hashes(target,True)!=pending['files']: raise InstallError('Installed files changed since staging; review required.')
@@ -441,7 +581,9 @@ class Worker:
             if not self.same_folder(source): continue
             exchange(staged,target)
             staged.rename(backup)
-        self.discover(); self.save()
+            activated=True
+        if activated: self.discover()
+        self.save()
 
     def handle_request(self, data):
         self.discover()
@@ -472,27 +614,42 @@ class Worker:
 
     def serve(self):
         # Startup checks fetch metadata only. Builds require a user request.
-        for source in self.discover():
-            if source.get('url') and source.get('update',True): self.check_status(source)
+        self.discover()
+        request=self.home/'request.json'
+        heartbeat=self.home/'heartbeat.json'
+        startup=True
         while True:
-            self.discover(); self.save()
-            atomic(self.home/'heartbeat.json',{'time':time.time()})
-            request=self.home/'request.json'
-            if request.exists():
-                try:
-                    safe_tree(request)
-                    if request.stat().st_size>8192: raise InstallError('Request exceeds size limit.')
-                    data=json.loads(request.read_text()); request.unlink()
-                    result=self.handle_request(data)
-                    atomic(self.home/'result.json',{'status':result})
-                except Exception as error:
-                    atomic(self.home/'result.json',{'status':str(error) if isinstance(error,InstallError) else 'Installation failed; previous copy retained.'})
-            time.sleep(1)
+            with contextlib.closing(PluginEvents()) as events:
+                events.subscribe(self)
+                if startup:
+                    for source in self.sources:
+                        if source.get('url') and source.get('update',True): self.check_status(source)
+                    startup=False
+                self.save()
+                # Bound staleness even for lost events, unsupported filesystems
+                # or a worktree whose common Git directory is outside this tree.
+                refresh=time.monotonic()+(300 if events.complete else 30)
+                while True:
+                    atomic(heartbeat,{'time':time.time()})
+                    if request.exists():
+                        try:
+                            safe_path(request)
+                            if request.stat().st_size>8192: raise InstallError('Request exceeds size limit.')
+                            data=json.loads(request.read_text()); request.unlink()
+                            result=self.handle_request(data)
+                            atomic(self.home/'result.json',{'status':result})
+                        except Exception as error:
+                            atomic(self.home/'result.json',{'status':str(error) if isinstance(error,InstallError) else 'Installation failed; previous copy retained.'})
+                    time.sleep(1)
+                    changed=events.changed() if time.monotonic()<refresh else None
+                    if changed is None or changed:
+                        self.discover(changed)
+                        break
 
 
 def main():
     parser=argparse.ArgumentParser(); parser.add_argument('mode',choices=['activate','serve']); parser.add_argument('app'); args=parser.parse_args()
-    worker=Worker(args.app)
+    worker=Worker(args.app, discover_on_init=False)
     def stop(*_): worker.cancel(); raise SystemExit(0)
     signal.signal(signal.SIGTERM,stop); signal.signal(signal.SIGINT,stop)
     if args.mode=='activate': worker.activate()

@@ -6,6 +6,7 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
 {
     using System;
     using System.Collections.Generic;
+    using System.Collections.ObjectModel;
     using System.Linq;
     using System.Numerics;
     using System.Runtime.InteropServices;
@@ -21,6 +22,7 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
     using ImGuiNET;
     using RemoteEnums;
     using UiElement;
+    using Grid = GameOffsets.Natives.StdTuple2D<int>;
 
     /// <summary>
     ///     This is actually UiRoot main child which contains
@@ -36,6 +38,7 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
     public class ImportantUiElements : RemoteObjectBase
     {
         private static readonly int[] CurrencyExchangePanelChildPath = { 114, 20, 6, 1 };
+        private static readonly int[] PauseMenuChildPath = { 103, 17 };
         private static readonly int[] LeftPanelCoopPath = { 22 };
         private static readonly int[] RightPanelCoopPath = { 23 };
 
@@ -51,7 +54,7 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
         // reverse engineering (dfb52db through afecda4), based on live-memory inspection and
         // Ghidra analysis. Keep the behavioral notes with the offsets when updating them.
         // The panel owns a flat vector of {unknown, source grid, target grid} connection edges.
-        private const int AtlasNodeConnectionsVectorOffset = 0x5E8;
+        private const int AtlasNodeConnectionsVectorOffset = 0x5F0;
         private const int AtlasNodeContentNameOffset = 0x278;
 
         // +0x388 is the separate vector<u32> content-token store. It contains alternating
@@ -93,10 +96,9 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
         private readonly UiElementParents rootCache;
         private readonly UiElementParents passiveSkillTreeCache;
         private readonly UiElementParents atlasCache;
-        private readonly List<AtlasMapNode> atlasMaps = new();
-        private readonly List<AtlasRegionButton> atlasOceanButtons = new();
-        private readonly List<PlayerMarker> atlasMarkers = new();
-        private int atlasMapCacheFrameCounter = int.MaxValue;
+        private AtlasNodeConnectionEdgeOffsets[] atlasEdges = [];
+        private IntPtr cachedAtlasAddress;
+        private int atlasMapCacheFrameCounter;
         private int cachedAtlasMapCount = -1;
 
         [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -147,8 +149,10 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
             this.AtlasSkillsPanel = new(IntPtr.Zero, this.rootCache);
             this.TempleConsole = new(IntPtr.Zero, this.rootCache);
             this.CurrencyExchangePanel = new(IntPtr.Zero, this.rootCache);
+            this.PauseMenu = new(IntPtr.Zero, this.rootCache);
             this.GemcuttingPanel = new(IntPtr.Zero, this.rootCache);
             this.SupportGemcuttingPanel = new(IntPtr.Zero, this.rootCache);
+            this.GenericItemContainer = new(IntPtr.Zero, this.rootCache);
             this.LeftPanel = new(IntPtr.Zero, this.rootCache);
             this.RightPanel = new(IntPtr.Zero, this.rootCache);
             this.ChatParent = new(IntPtr.Zero, this.rootCache);
@@ -178,6 +182,14 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
         ///     GameUi -> child 22 -> child 0.
         /// </summary>
         public UiElementBase WorldMapPanel { get; }
+
+        /// <summary>The parent shared by the act maps, endgame map and their mission controls.</summary>
+        public UiElementBase? WorldMapContainer =>
+            this.WorldMapPanel.TryGetParent(out var parent) ? parent : null;
+
+        /// <summary>Resolves a UI pointer with the same parent cache and scaling as the built-in panels.</summary>
+        public UiElementBase? GetPanelAt(IntPtr address) =>
+            ValidUiElementOrZero(address) == IntPtr.Zero ? null : new UiElementBase(address, this.rootCache);
 
         /// <summary>
         ///     Gets the Act 1 tab under the checkpoint / world-travel map panel.
@@ -232,17 +244,27 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
         /// <summary>
         ///     Gets the current Atlas map nodes exposed for plugins.
         /// </summary>
-        public IReadOnlyList<AtlasMapNode> AtlasMaps => this.atlasMaps;
+        public IReadOnlyList<AtlasMapNode> AtlasMaps { get; private set; } = [];
+
+        /// <summary>Changes when a complete atlas snapshot is published or invalidated.</summary>
+        public long AtlasRevision { get; private set; }
+
+        /// <summary>Changes with the panel, graph, map identities or traversal states, not label/content refreshes.</summary>
+        public long AtlasRoutingRevision { get; private set; }
+
+        /// <summary>Undirected atlas adjacency, including endpoints with no materialized widget.</summary>
+        public IReadOnlyDictionary<Grid, IReadOnlyList<Grid>> AtlasConnections { get; private set; }
+            = ReadOnlyDictionary<Grid, IReadOnlyList<Grid>>.Empty;
 
         /// <summary>Gets the Uncharted Waters region buttons currently materialized by the atlas panel.</summary>
-        public IReadOnlyList<AtlasRegionButton> AtlasOceanButtons => this.atlasOceanButtons;
+        public IReadOnlyList<AtlasRegionButton> AtlasOceanButtons { get; private set; } = [];
 
         /// <summary>
         ///     Gets the "you are here" marker children on the Atlas (fp 0x502EF3).
         ///     These are not real map nodes — they render on the player's current
         ///     node. Exposed so plugins can draw a position indicator.
         /// </summary>
-        public IReadOnlyList<PlayerMarker> AtlasMarkers => this.atlasMarkers;
+        public IReadOnlyList<PlayerMarker> AtlasMarkers { get; private set; } = [];
 
         /// <summary>
         ///     Gets the currently-open left-side panel UiElement (character, skills, etc.).
@@ -268,6 +290,17 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
         public UiElementBase CurrencyExchangePanel { get; }
 
         /// <summary>
+        ///     Gets the shared parent of the expanded and minimized Esc menus.
+        ///     PoE2 1.0 keeps InGameState active while the menu is visible.
+        /// </summary>
+        public UiElementBase PauseMenu { get; }
+
+        /// <summary>
+        ///     Gets whether the keyboard and mouse pause menu is open in either layout.
+        /// </summary>
+        public bool IsPauseMenuOpen => this.PauseMenu.TotalChildrens == 3 && this.PauseMenu.IsVisible;
+
+        /// <summary>
         ///     Gets the Gemcutting panel visibility gate.
         /// </summary>
         public UiElementBase GemcuttingPanel { get; }
@@ -276,6 +309,11 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
         ///     Gets the Support Gemcutting panel visibility gate.
         /// </summary>
         public UiElementBase SupportGemcuttingPanel { get; }
+
+        /// <summary>
+        ///     Gets the generic item container on the mouse and keyboard UI.
+        /// </summary>
+        public UiElementBase GenericItemContainer { get; }
 
         /// <summary>
         ///     Gets a value indicating whether any large blocking panel is currently open
@@ -417,7 +455,7 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
             {
                 foreach (var marker in this.AtlasMarkers)
                 {
-                    var mapNode = this.atlasMaps.Find(m => m.Index == marker.MapNodeIndex);
+                    var mapNode = this.AtlasMaps.FirstOrDefault(m => m.Index == marker.MapNodeIndex);
                     var label = mapNode != null
                         ? $"{marker.Index} -> {mapNode.DisplayName} (idx {marker.MapNodeIndex})"
                         : $"{marker.Index}: Marker##AtlasMarker{marker.Index}";
@@ -468,15 +506,15 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
             this.AtlasSkillsPanel.Address = IntPtr.Zero;
             this.TempleConsole.Address = IntPtr.Zero;
             this.CurrencyExchangePanel.Address = IntPtr.Zero;
+            this.PauseMenu.Address = IntPtr.Zero;
             this.GemcuttingPanel.Address = IntPtr.Zero;
             this.SupportGemcuttingPanel.Address = IntPtr.Zero;
+            this.GenericItemContainer.Address = IntPtr.Zero;
             this.LeftPanel.Address = IntPtr.Zero;
             this.RightPanel.Address = IntPtr.Zero;
             this.ChatParent.Address = IntPtr.Zero;
-            this.atlasMaps.Clear();
+            this.ClearAtlasSnapshot();
             this.atlasCache.Clear();
-            this.atlasMapCacheFrameCounter = int.MaxValue;
-            this.cachedAtlasMapCount = -1;
             this.SkillTreeNodesUiElements.Clear();
         }
 
@@ -484,6 +522,10 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
         protected override void UpdateData(bool hasAddressChanged)
         {
             this.UpdateParentsCache();
+            // Children are the toggle, full menu and compact banner. Their labels are localized.
+            this.PauseMenu.Address = Core.GHSettings.EnableControllerMode
+                ? IntPtr.Zero
+                : ResolveChildAddress(this.Address, PauseMenuChildPath);
             var reader = Core.Process.Handle;
             var data1 = reader.ReadMemory<ImportantUiElementsOffsets>(Core.GHSettings.IsTaiwanClient ? this.Address - 0x08 : this.Address);
             if (Core.GHSettings.EnableControllerMode)
@@ -501,6 +543,7 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
                     this.RightPanel.Address = IntPtr.Zero;
                 }
                 this.ChatParent.Address = IntPtr.Zero;
+                this.GenericItemContainer.Address = IntPtr.Zero;
                 this.passiveskilltreenodes.Address = IntPtr.Zero;
                 this.sekhemasTrialMapPanel.Address = IntPtr.Zero;
             }
@@ -511,6 +554,7 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
                 this.LeftPanel.Address = ValidUiElementOrZero(data1.LeftPanelPtr);
                 this.RightPanel.Address = ValidUiElementOrZero(data1.RightPanelPtr);
                 this.ChatParent.Address = ValidUiElementOrZero(data1.ChatParentPtr);
+                this.GenericItemContainer.Address = ValidUiElementOrZero(data1.GenericItemContainerPtr);
                 this.passiveskilltreenodes.Address = ResolveChildAddress(data1.PassiveSkillTreePanel, [2]);
                 this.updatePassiveSkillTreeData();
                 this.sekhemasTrialMapPanel.Address = ResolveChildAddress(data1.SekhemasTrialMapParentPtr, [0]);
@@ -541,42 +585,56 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
             this.TempleConsole.Address = ResolveChildAddress(this.Address, TempleConsoleChildPath);
         }
 
+        private void ClearAtlasSnapshot()
+        {
+            if (this.cachedAtlasAddress == IntPtr.Zero)
+            {
+                return;
+            }
+
+            this.AtlasMaps = [];
+            this.AtlasOceanButtons = [];
+            this.AtlasMarkers = [];
+            this.AtlasConnections = ReadOnlyDictionary<Grid, IReadOnlyList<Grid>>.Empty;
+            this.atlasEdges = [];
+            this.cachedAtlasAddress = IntPtr.Zero;
+            this.cachedAtlasMapCount = -1;
+            this.atlasMapCacheFrameCounter = 0;
+            this.AtlasRoutingRevision++;
+            this.AtlasRevision++;
+        }
+
         private void UpdateAtlasMapData()
         {
             if (this.Atlas.Address == IntPtr.Zero || !this.Atlas.IsVisible)
             {
-                this.atlasMaps.Clear();
-                this.atlasOceanButtons.Clear();
-                this.atlasMarkers.Clear();
+                this.ClearAtlasSnapshot();
                 this.atlasCache.Clear();
-                this.cachedAtlasMapCount = -1;
-                this.atlasMapCacheFrameCounter = int.MaxValue;
                 return;
             }
 
             var atlasCount = this.Atlas.TotalChildrens;
             if (atlasCount <= 0 || atlasCount > 30000)
             {
-                this.atlasMaps.Clear();
-                this.atlasOceanButtons.Clear();
-                this.atlasMarkers.Clear();
-                this.cachedAtlasMapCount = -1;
-                this.atlasMapCacheFrameCounter = int.MaxValue;
+                this.ClearAtlasSnapshot();
                 return;
             }
 
-            if (++this.atlasMapCacheFrameCounter < AtlasMapCacheRefreshFrames &&
+            if (this.cachedAtlasAddress == this.Atlas.Address &&
                 this.cachedAtlasMapCount == atlasCount &&
-                this.atlasMaps.Count > 0)
+                this.AtlasMaps.Count > 0 &&
+                ++this.atlasMapCacheFrameCounter < AtlasMapCacheRefreshFrames)
             {
                 return;
             }
 
             var reader = Core.Process.Handle;
-            var connections = ReadAtlasConnections(this.Atlas.Address);
+            var vector = reader.ReadMemory<StdVector>(this.Atlas.Address + AtlasNodeConnectionsVectorOffset);
+            var edges = reader.ReadStdVector<AtlasNodeConnectionEdgeOffsets>(vector);
+            var connections = SameEdges(this.atlasEdges, edges) ? this.AtlasConnections : BuildAtlasConnections(edges);
             var maps = new List<AtlasMapNode>(atlasCount);
             var oceanButtons = new List<AtlasRegionButton>();
-            var markers = new List<PlayerMarker>(2);
+            var markers = new List<(int Index, IntPtr Address, Vector2 Center)>(2);
             var markerFpMasked = AtlasCurrentNodeMarkerFp & ~IsVisibleMask;
             for (var i = 0; i < atlasCount; i++)
             {
@@ -595,7 +653,7 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
                 var fpMasked = flags & ~IsVisibleMask;
                 if (fpMasked == markerFpMasked && (flags & IsVisibleMask) != 0)
                 {
-                    markers.Add(new PlayerMarker(i, nodeUi.Address, -1));
+                    markers.Add((i, nodeUi.Address, nodeUi.Position + nodeUi.Size * 0.5f));
                     continue;
                 }
 
@@ -623,52 +681,64 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
                 }
             }
 
-            this.atlasMaps.Clear();
-            this.atlasMaps.AddRange(maps);
-            this.atlasOceanButtons.Clear();
-            this.atlasOceanButtons.AddRange(oceanButtons);
-
-            // Resolve each marker to the map node it sits on. The marker
-            // renders above the node, so offset its Y center downward ~100px
-            // before the nearest-center search to avoid picking the node above.
-            const float markerYOffset = 100f;
-            var mapCenters = new List<(Vector2 Center, int Index)>(maps.Count);
-            for (int mi = 0; mi < maps.Count; mi++)
-            {
-                var mu = this.Atlas[maps[mi].Index];
-                if (mu == null) continue;
-                mapCenters.Add((mu.Position + mu.Size * 0.5f, maps[mi].Index));
-            }
-
+            // The marker renders above the node. Resolve against the already materialized children.
             var resolved = new List<PlayerMarker>(markers.Count);
             foreach (var m in markers)
             {
-                var mu = this.Atlas[m.Index];
-                if (mu == null) continue;
-                var markerPos = mu.Position + mu.Size * 0.5f;
-                markerPos.Y += markerYOffset;
-
+                var markerPos = m.Center + new Vector2(0, 100f);
                 int bestIdx = -1;
                 float bestD = float.MaxValue;
-                foreach (var (center, index) in mapCenters)
+                foreach (var map in maps)
                 {
-                    var d = Vector2.DistanceSquared(markerPos, center);
-                    if (d < bestD) { bestD = d; bestIdx = index; }
+                    var ui = this.Atlas[map.Index];
+                    if (ui == null) continue;
+                    var d = Vector2.DistanceSquared(markerPos, ui.Position + ui.Size * 0.5f);
+                    if (d < bestD) { bestD = d; bestIdx = map.Index; }
                 }
 
                 resolved.Add(new PlayerMarker(m.Index, m.Address, bestIdx));
             }
 
-            this.atlasMarkers.Clear();
-            this.atlasMarkers.AddRange(resolved);
+            // Do not mutate a previous snapshot: plugins may still hold its lists while hidden.
+            if (this.cachedAtlasAddress != this.Atlas.Address ||
+                !ReferenceEquals(connections, this.AtlasConnections) ||
+                !SameRoutingNodes(this.AtlasMaps, maps))
+            {
+                this.AtlasRoutingRevision++;
+            }
+
+            this.AtlasMaps = maps.AsReadOnly();
+            this.AtlasOceanButtons = oceanButtons.AsReadOnly();
+            this.AtlasMarkers = resolved.AsReadOnly();
+            this.AtlasConnections = connections;
+            this.atlasEdges = edges;
+            this.cachedAtlasAddress = this.Atlas.Address;
             this.cachedAtlasMapCount = atlasCount;
             this.atlasMapCacheFrameCounter = 0;
+            this.AtlasRevision++;
+        }
+
+        private static bool SameRoutingNodes(IReadOnlyList<AtlasMapNode> previous, List<AtlasMapNode> current)
+        {
+            if (previous.Count != current.Count) return false;
+            for (var i = 0; i < current.Count; i++)
+            {
+                var a = previous[i];
+                var b = current[i];
+                if (a.GridPosition.X != b.GridPosition.X || a.GridPosition.Y != b.GridPosition.Y ||
+                    a.State != b.State || a.MapId != b.MapId)
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         private static AtlasMapNode? ReadAtlasMapNode(
             int index,
             UiElementBase nodeUi,
-            Dictionary<StdTuple2D<int>, List<StdTuple2D<int>>> connections)
+            IReadOnlyDictionary<Grid, IReadOnlyList<Grid>> connections)
         {
             var nodeAddr = nodeUi.Address;
             if (nodeAddr == IntPtr.Zero)
@@ -896,23 +966,33 @@ namespace GameHelper.RemoteObjects.States.InGameStateObjects
                 contentNames.Add(name);
         }
 
-        private static Dictionary<StdTuple2D<int>, List<StdTuple2D<int>>> ReadAtlasConnections(IntPtr atlasAddress)
+        private static bool SameEdges(AtlasNodeConnectionEdgeOffsets[] previous, AtlasNodeConnectionEdgeOffsets[] current)
         {
-            var result = new Dictionary<StdTuple2D<int>, List<StdTuple2D<int>>>();
-            if (atlasAddress == IntPtr.Zero)
+            if (previous.Length != current.Length) return false;
+            for (var i = 0; i < current.Length; i++)
             {
-                return result;
+                ref readonly var a = ref previous[i];
+                ref readonly var b = ref current[i];
+                if (a.Source.X != b.Source.X || a.Source.Y != b.Source.Y ||
+                    a.Target.X != b.Target.X || a.Target.Y != b.Target.Y)
+                {
+                    return false;
+                }
             }
 
-            var reader = Core.Process.Handle;
-            var connectionVector = reader.ReadMemory<StdVector>(atlasAddress + AtlasNodeConnectionsVectorOffset);
-            var connections = reader.ReadStdVector<AtlasNodeConnectionEdgeOffsets>(connectionVector);
-            foreach (var connection in connections)
+            return true;
+        }
+
+        private static IReadOnlyDictionary<Grid, IReadOnlyList<Grid>> BuildAtlasConnections(AtlasNodeConnectionEdgeOffsets[] edges)
+        {
+            var result = new Dictionary<Grid, List<Grid>>();
+            foreach (var edge in edges)
             {
-                AddAtlasConnection(result, connection.Source, connection.Target);
+                AddAtlasConnection(result, edge.Source, edge.Target);
             }
 
-            return result;
+            return new ReadOnlyDictionary<Grid, IReadOnlyList<Grid>>(
+                result.ToDictionary(pair => pair.Key, pair => (IReadOnlyList<Grid>)pair.Value.AsReadOnly()));
         }
 
         private static void AddAtlasConnection(

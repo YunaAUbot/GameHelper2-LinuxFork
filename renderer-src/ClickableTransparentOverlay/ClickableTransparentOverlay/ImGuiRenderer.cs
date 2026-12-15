@@ -35,12 +35,26 @@
         readonly Dictionary<IntPtr, ID3D11ShaderResourceView> textureResources = new();
         private const int MaxNativeTextureBytes = 32 * 1024 * 1024;
         private const int MaxNativeTextureTotalBytes = 64 * 1024 * 1024;
-        private const int MaxNativeTextureWidth = 4096;
-        private const int MaxNativeTextureHeight = 8192;
+        internal const int MaxNativeTextureWidth = 4096;
+        internal const int MaxNativeTextureHeight = 8192;
         private const int MaxNativeTextureCount = 64;
-        internal sealed record NativeTexture(IntPtr Id, byte[] Pixels, int Width, int Height, bool Sent, bool InFlight, int UploadOffset);
+        internal int AvailableImageTextureBytes => this.nativeTextures.Count >= MaxNativeTextureCount
+            ? 0 : Math.Min(MaxNativeTextureBytes, MaxNativeTextureTotalBytes - this.nativeTextureBytes);
+
+        internal sealed class NativeTexture(IntPtr id, byte[] pixels, int width, int height)
+        {
+            public IntPtr Id { get; } = id;
+            public byte[] Pixels { get; } = pixels;
+            public int Width { get; } = width;
+            public int Height { get; } = height;
+            internal bool Submitted;
+            internal bool Sent;
+            internal int UploadOffset;
+        }
+
         readonly Dictionary<IntPtr, NativeTexture> nativeTextures = new();
-        readonly HashSet<long> nativeTextureDeletes = new();
+        readonly LinkedList<NativeTexture> pendingUploads = new();
+        readonly Queue<long> nativeTextureDeletes = new();
         readonly HashSet<long> nativeTextureDeletesInFlight = new();
         private int nativeTextureBytes;
         private readonly bool nativeOnly;
@@ -53,45 +67,60 @@
         internal (byte[] Pixels, int Width, int Height, IntPtr TextureId) GetNativeFontAtlas() =>
             (this.nativeFontPixels, this.nativeFontWidth, this.nativeFontHeight, this.nativeFontTextureId);
 
-        internal NativeTexture[] GetPendingNativeTextures() =>
-            this.nativeTextures.Values.Where(texture => !texture.Sent && !texture.InFlight)
-                .OrderByDescending(texture => texture.UploadOffset).ThenBy(texture => texture.Id.ToInt64()).ToArray();
+        // Snapshots for transfer diagnostics. The render loop only peeks at the
+        // head: the native receiver can assemble just one partial upload at once.
+        internal NativeTexture[] GetPendingNativeTextures() => this.pendingUploads.ToArray();
+        internal long[] GetPendingNativeTextureDeletes() => this.nativeTextureDeletes.ToArray();
+        internal NativeTexture? NextNativeTexture => this.pendingUploads.First?.Value;
+        internal bool TryPeekNativeTextureDelete(out long id) => this.nativeTextureDeletes.TryPeek(out id);
 
         internal void MarkNativeTextureChunkSent(IntPtr id, int chunkBytes)
         {
-            if (this.nativeTextures.TryGetValue(id, out var texture))
-            {
-                var offset = checked(texture.UploadOffset + chunkBytes);
-                this.nativeTextures[id] = texture with { UploadOffset = offset, InFlight = offset == texture.Pixels.Length };
-            }
+            var texture = this.pendingUploads.First!.Value;
+            if (texture.Id != id) throw new InvalidOperationException("Native texture upload out of order.");
+            texture.Submitted = true;
+            texture.UploadOffset += chunkBytes;
+            if (texture.UploadOffset == texture.Pixels.Length) this.pendingUploads.RemoveFirst();
         }
 
         internal void AcknowledgeNativeTexture(IntPtr id, bool success)
         {
-            if (this.nativeTextures.TryGetValue(id, out var texture))
-                this.nativeTextures[id] = texture with { Sent = success, InFlight = false, UploadOffset = success ? texture.Pixels.Length : 0 };
+            if (!this.nativeTextures.TryGetValue(id, out var texture) || texture.Sent) return;
+            if (texture.UploadOffset != texture.Pixels.Length)
+            {
+                // A receiver may reject the first chunk before the final one is queued.
+                if (!success) texture.UploadOffset = 0;
+                return;
+            }
+            texture.Sent = success;
+            if (!success)
+            {
+                texture.UploadOffset = 0;
+                this.pendingUploads.AddLast(texture);
+            }
         }
 
-        internal long[] GetPendingNativeTextureDeletes() =>
-            this.nativeTextureDeletes.Where(id => !this.nativeTextureDeletesInFlight.Contains(id)).ToArray();
-
-        internal void MarkNativeTextureDeleteInFlight(long id) => this.nativeTextureDeletesInFlight.Add(id);
+        internal void MarkNativeTextureDeleteInFlight(long id)
+        {
+            if (this.nativeTextureDeletes.Dequeue() != id) throw new InvalidOperationException("Native texture delete out of order.");
+            this.nativeTextureDeletesInFlight.Add(id);
+        }
 
         internal void AcknowledgeNativeTextureDelete(long id, bool success)
         {
-            this.nativeTextureDeletesInFlight.Remove(id);
-            if (success) this.nativeTextureDeletes.Remove(id);
+            if (this.nativeTextureDeletesInFlight.Remove(id) && !success) this.nativeTextureDeletes.Enqueue(id);
         }
 
         internal void ResetNativeTransferStateForReconnect()
         {
-            foreach (var id in this.nativeTextures.Keys.ToArray())
+            foreach (var texture in this.nativeTextures.Values)
             {
-                var texture = this.nativeTextures[id];
-                if (texture.InFlight || (!texture.Sent && texture.UploadOffset > 0))
-                    this.nativeTextures[id] = texture with { InFlight = false, UploadOffset = 0 };
+                if (texture.Sent) continue;
+                if (texture.UploadOffset == texture.Pixels.Length) this.pendingUploads.AddLast(texture);
+                texture.UploadOffset = 0;
             }
 
+            foreach (var id in this.nativeTextureDeletesInFlight) this.nativeTextureDeletes.Enqueue(id);
             this.nativeTextureDeletesInFlight.Clear();
         }
 
@@ -253,6 +282,7 @@
             if (device == null)
             {
                 this.nativeTextures.Clear();
+                this.pendingUploads.Clear();
                 this.nativeTextureDeletes.Clear();
                 this.nativeTextureDeletesInFlight.Clear();
                 this.nativeTextureBytes = 0;
@@ -303,7 +333,9 @@
                     new ReadOnlySpan<byte>(source + y * image.RowBytes, rowBytes)
                         .CopyTo(pixels.AsSpan(y * rowBytes, rowBytes));
                 var handle = new IntPtr(++this.nextNativeTextureId);
-                this.nativeTextures.Add(handle, new NativeTexture(handle, pixels, image.Width, image.Height, false, false, 0));
+                var upload = new NativeTexture(handle, pixels, image.Width, image.Height);
+                this.nativeTextures.Add(handle, upload);
+                this.pendingUploads.AddLast(upload);
                 this.nativeTextureBytes += bytes;
                 return handle;
             }
@@ -321,7 +353,8 @@
             {
                 if (!this.nativeTextures.Remove(handle, out var texture)) return false;
                 this.nativeTextureBytes -= texture.Pixels.Length;
-                if (texture.Sent || texture.InFlight || texture.UploadOffset > 0) this.nativeTextureDeletes.Add(handle.ToInt64());
+                if (texture.UploadOffset < texture.Pixels.Length) this.pendingUploads.Remove(texture);
+                if (texture.Submitted) this.nativeTextureDeletes.Enqueue(handle.ToInt64());
                 return true;
             }
 

@@ -20,6 +20,23 @@ The first check will exit 1 if any generated file is missing or stale. Running w
 
 Build the whole solution to embed the TSVs and JSON and recompile plugins that inline enum values. Rebuild separately distributed plugins that use these enums too. Review saved numeric stat filters and animation expressions such as `PlayerAnimation.Equals(268)` by name against the previous enum in Git. The exporter leaves user settings untouched.
 
+## PlayerBuffBar skill icons
+
+Refresh both files together after a game update. The cooldown record gives
+the zero-based ActiveSkills row. The exporter reads the stable ID, English
+display name and icon path at bytes 0, 8 and 40 respectively (348-byte rows
+in 1.0), extracts the referenced DDS textures and writes
+`Plugins/PlayerBuffBar/SkillIcons.png` and `SkillIcons.json`. The JSON maps
+each row to its ID, name and a 64-pixel cell or -1 for no icon. Row order can change even
+when the artwork stays the same.
+
+```powershell
+python -m pip install Pillow
+python tools/export_skill_icons.py $game
+python tools/export_skill_icons.py $game --check
+dotnet build GameOverlay.sln -c Release
+```
+
 ## Sources and conventions
 
 The original area TSV identified `extract_worldareas_dat.py` as its source. The old category TSV credited `pathofexile-dat`. The repository exporter replaces both workflows. It hashes lowercase paths with MurmurHash64A, looks up the bundle and byte range in the index, and uses pyooz to decompress the relevant chunks. All tables below are the base English `Data/Balance/<table>.datc64` files.
@@ -32,6 +49,25 @@ The original area TSV identified `extract_worldareas_dat.py` as its source. The 
 | RemoteEnums/Animation.cs | Animation.Id at 0 in file order. Runtime ID is the zero-based row index. | 1,376 |
 
 Counts are a comparison point for 1.0.0. Check additions, removals and changed IDs on each patch. For example, 1.0.0 has `is_dead = 2402`, `map_ritual_rite_additional_maps = 26245` and `DodgeRoll = 0x128`. When the game is available, compare Actor.AnimationId during a roll and a known stat in the GH data viewer.
+
+## Radar minimap icons
+
+The game stores the sheet as a BC7 texture in `Art/2DArt/Minimap/Player.dds`.
+Use the same `$game` directory and pyooz installation as above. The converter
+also needs Pillow with BC7 support. Run it before building the solution.
+
+```powershell
+python -m pip install Pillow==13.0.0
+python tools/export_radar_icons.py $game
+python tools/export_radar_icons.py $game --check
+```
+
+The converter saves the full-resolution RGBA image to `Plugins/Radar/icons.png`.
+The check compares decoded pixels, so PNG compression differences do not matter.
+PoE2 1.0.0 uses 14 columns and 90 rows of 64 × 64 pixels. Radar stores selections
+as zero-based column and row numbers. If icons move, review existing selections
+and defaults in `RadarSettings.cs`. The converter rejects a changed column count
+or a shorter sheet to avoid silently dropping saved selections.
 
 ## Manual review
 
